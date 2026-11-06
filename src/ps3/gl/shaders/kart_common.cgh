@@ -1,0 +1,49 @@
+/* Cg ports of the GLSL helpers in r_opengl.c; keep the math identical to the PC build.
+ * light = (lighting, fade_start, fade_end, leveltime), depth = gl_FragCoord.z / gl_FragCoord.w. */
+
+float R_FragDepth(float depth2)
+{
+    return depth2 * 0.5;
+}
+
+float R_DoomColormap(float light, float z)
+{
+    float lightnum = clamp(light / 17.0, 0.0, 15.0);
+    float lightz = clamp(z / 16.0, 0.0, 127.0);
+    float startmap = (15.0 - lightnum) * 4.0;
+    float scale = 160.0 / (lightz + 1.0);
+    return startmap - scale * 0.5;
+}
+
+float R_DoomLightingEquation(float light, float z)
+{
+    float colormap = floor(R_DoomColormap(light, z)) + 0.5;
+    return clamp(colormap, 0.0, 31.0) / 32.0;
+}
+
+float4 R_SoftwareTint(float4 base_color, float4 tint_color)
+{
+    float4 final_color = base_color;
+    if (tint_color.a > 0.0)
+    {
+        float color_bright = sqrt((base_color.r * base_color.r) + (base_color.g * base_color.g) + (base_color.b * base_color.b));
+        float strength = sqrt(9.0 * tint_color.a);
+        final_color.r = clamp((color_bright * (tint_color.r * strength)) + (base_color.r * (1.0 - strength)), 0.0, 1.0);
+        final_color.g = clamp((color_bright * (tint_color.g * strength)) + (base_color.g * (1.0 - strength)), 0.0, 1.0);
+        final_color.b = clamp((color_bright * (tint_color.b * strength)) + (base_color.b * (1.0 - strength)), 0.0, 1.0);
+    }
+    return final_color;
+}
+
+float4 R_SoftwareFade(float4 final_color, float4 fade_color, float4 light, float depth)
+{
+    float darkness = R_DoomLightingEquation(light.x, depth);
+    if (light.y != 0.0 || light.z != 31.0)
+    {
+        float fs = light.y / 31.0;
+        float fe = light.z / 31.0;
+        float fd = fe - fs;
+        darkness = clamp((darkness - fs) * (1.0 / fd), 0.0, 1.0);
+    }
+    return lerp(final_color, fade_color, darkness);
+}

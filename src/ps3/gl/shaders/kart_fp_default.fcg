@@ -1,0 +1,13 @@
+/* GLSL_DEFAULT_FRAGMENT_SHADER: texture times the poly_color uniform. */
+
+void main(
+    float2 tc0  : TEXCOORD0,
+    float4 poly : TEXCOORD2,
+
+    uniform sampler2D tex0,
+
+    out float4 oColor : COLOR
+)
+{
+    oColor = tex2D(tex0, tc0) * poly;
+}

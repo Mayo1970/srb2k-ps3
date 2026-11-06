@@ -1,0 +1,32 @@
+/* GLSL_WATER_FRAGMENT_SHADER: software lighting with a leveltime texture ripple. */
+#include "kart_common.cgh"
+
+void main(
+    float2 tc0   : TEXCOORD0,
+    float4 poly  : TEXCOORD2,
+    float4 tint  : TEXCOORD3,
+    float4 fade  : TEXCOORD4,
+    float4 light : TEXCOORD5,
+    float  depth2 : TEXCOORD6,
+
+    uniform sampler2D tex0,
+
+    out float4 oColor : COLOR
+)
+{
+    float depth = R_FragDepth(depth2);
+    const float freq = 0.025;
+    const float amp = 0.025;
+    const float speed = 2.0;
+    const float pi = 3.14159;
+    float z = depth / 2.0;
+    float a = -pi * (z * freq) + (light.w * speed);
+    float sdistort = sin(a) * amp;
+    float cdistort = cos(a) * amp;
+    float4 texel = tex2D(tex0, float2(tc0.x - sdistort, tc0.y - cdistort));
+    float4 base_color = texel * poly;
+    float4 final_color = R_SoftwareTint(base_color, tint);
+    final_color = R_SoftwareFade(final_color, fade, light, depth);
+    final_color.a = texel.a * poly.a;
+    oColor = final_color;
+}

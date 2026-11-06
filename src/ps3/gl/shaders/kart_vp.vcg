@@ -1,0 +1,40 @@
+/* Kart GLSL uniforms arrive as vertex constants and pass through as interpolants:
+ * patching fragment constants per batch would rewrite microcode the RSX may still read. */
+
+void main(
+    float4 position : ATTR0,
+    float4 color    : ATTR3,
+    float2 tc0      : ATTR8,
+    float2 tc1      : ATTR9,
+
+    uniform float4x4 mvp,
+    uniform float4   poly_color,
+    uniform float4   tint_color,
+    uniform float4   fade_color,
+    uniform float4   light_params,
+
+    out float4 oPosition : POSITION,
+    out float4 oColor    : COLOR0,
+    out float2 oTc0      : TEXCOORD0,
+    out float2 oTc1      : TEXCOORD1,
+    out float4 oPoly     : TEXCOORD2,
+    out float4 oTint     : TEXCOORD3,
+    out float4 oFade     : TEXCOORD4,
+    out float4 oLight    : TEXCOORD5,
+    out float  oDepth    : TEXCOORD6
+)
+{
+    float4 clip = mul(mvp, position);
+
+    oPosition = clip;
+    oColor    = color;
+    oTc0      = tc0;
+    oTc1      = tc1;
+    oPoly     = poly_color;
+    oTint     = tint_color;
+    oFade     = fade_color;
+    oLight    = light_params;
+    /* Twice GLSL gl_FragCoord.z / gl_FragCoord.w (depth range [0,1]); the FP halves it so
+     * this program has no literal constants. Linear in eye space, so interpolation is exact. */
+    oDepth    = clip.z + clip.w;
+}
