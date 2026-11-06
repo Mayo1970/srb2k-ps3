@@ -30,6 +30,14 @@
 #ifdef _PS3
 #include "../../ps3/ps3_ogl.h"
 #include "../../ps3/ps3_mem.h"
+#include "../../ps3/ps3_perf.h"
+/* Prototype from ps3gl.h; declared here so this file does not pull in that GL header. */
+void ps3gl_DrawFans(const float *xyzst, uint32_t stride_bytes,
+                    const uint32_t *fan_first, const uint32_t *fan_count,
+                    uint32_t num_fans, uint32_t total_verts);
+uint32_t ps3gl_ModelUpload(const void *data, uint32_t bytes);
+int ps3gl_DrawModelMesh(uint32_t pos0, uint32_t pos1, uint32_t uv, uint32_t idx,
+                        uint32_t count, float weight);
 #endif
 
 #if defined (HWRENDER) && !defined (NOROPENGL)
@@ -1509,9 +1517,15 @@ EXPORT void HWRAPI(SetBlend) (FBITFIELD PolyFlags)
 // -----------------+
 EXPORT void HWRAPI(SetTexture) (FTextureInfo *pTexInfo)
 {
+#ifdef _PS3
+	PS3_Perf_Begin(PS3_PERF_GLTEX);
+#endif
 	if (!pTexInfo)
 	{
 		SetNoTexture();
+#ifdef _PS3
+		PS3_Perf_End(PS3_PERF_GLTEX);
+#endif
 		return;
 	}
 	else if (pTexInfo->downloaded)
@@ -1759,6 +1773,9 @@ EXPORT void HWRAPI(SetTexture) (FTextureInfo *pTexInfo)
 		else // initialisation de la liste
 			gr_cachetail = gr_cachehead =  pTexInfo;
 	}
+#ifdef _PS3
+	PS3_Perf_End(PS3_PERF_GLTEX);
+#endif
 }
 
 static void load_shaders(FSurfaceInfo *Surface, GLRGBAFloat *poly, GLRGBAFloat *tint, GLRGBAFloat *fade)
@@ -1864,11 +1881,16 @@ int unsortedVertexArraySize = 0;
 int unsortedVertexArrayAllocSize = 65536;
 
 #ifdef _PS3
+// per-batch fan list for ps3gl_DrawFans, one entry per polygon
+static uint32_t *ps3FanFirst = NULL;
+static uint32_t *ps3FanCount = NULL;
+static uint32_t ps3FanAlloc = 0;
+
 // The batch arrays live outside the zone; keep the PS3 memory budget in step with their size.
 static void PS3_ChargeBatchArrays(void)
 {
 	static size_t charged = 0;
-	size_t size = (size_t)finalVertexArrayAllocSize * (sizeof (FOutVector) + 3 * sizeof (UINT32))
+	size_t size = (size_t)ps3FanAlloc * 2 * sizeof (uint32_t)
 		+ (size_t)polygonArrayAllocSize * (sizeof (PolygonArrayEntry) + sizeof (unsigned int))
 		+ (size_t)unsortedVertexArrayAllocSize * sizeof (FOutVector);
 
@@ -1881,14 +1903,23 @@ EXPORT void HWRAPI(StartBatching) (void)
 {
 	//CONS_Printf("StartBatching begin\n");
 	// init arrays if that has not been done yet
+#ifdef _PS3
+	if (!unsortedVertexArray)
+#else
 	if (!finalVertexArray)
+#endif
 	{
+#ifndef _PS3
 		finalVertexArray = malloc(finalVertexArrayAllocSize * sizeof(FOutVector));
 		finalVertexIndexArray = malloc(finalVertexArrayAllocSize * 3 * sizeof(UINT32));
+#endif
 		polygonArray = malloc(polygonArrayAllocSize * sizeof(PolygonArrayEntry));
 		polygonIndexArray = malloc(polygonArrayAllocSize * sizeof(unsigned int));
 		unsortedVertexArray = malloc(unsortedVertexArrayAllocSize * sizeof(FOutVector));
 #ifdef _PS3
+		ps3FanFirst = malloc(polygonArrayAllocSize * sizeof(uint32_t));
+		ps3FanCount = malloc(polygonArrayAllocSize * sizeof(uint32_t));
+		ps3FanAlloc = polygonArrayAllocSize;
 		PS3_ChargeBatchArrays();
 #endif
 	}
@@ -1963,8 +1994,14 @@ static int comparePolygonsNoShaders(const void *p1, const void *p2)
 // the parameters for this functions (numPolys etc.) are used to return rendering stats
 EXPORT void HWRAPI(RenderBatches) (int *sNumPolys, int *sNumVerts, int *sNumCalls, int *sNumShaders, int *sNumTextures, int *sNumPolyFlags, int *sNumColors)
 {
+#ifndef _PS3
 	int finalVertexWritePos = 0;// position in finalVertexArray
+#endif
 	int finalIndexWritePos = 0;// position in finalVertexIndexArray
+#ifdef _PS3
+	uint32_t numFans = 0;// fans collected for ps3gl_DrawFans
+	uint32_t fanVerts = 0;// vertices covered by those fans
+#endif
 
 	int polygonReadPos = 0;// position in polygonIndexArray
 
@@ -1977,7 +2014,9 @@ EXPORT void HWRAPI(RenderBatches) (int *sNumPolys, int *sNumVerts, int *sNumCall
 	GLRGBAFloat firstTint = {0,0,0,0};
 	GLRGBAFloat firstFade = {0,0,0,0};
 
+#ifndef _PS3
 	boolean needRebind = false;
+#endif
 
 	int i;
 
@@ -2001,10 +2040,16 @@ EXPORT void HWRAPI(RenderBatches) (int *sNumPolys, int *sNumVerts, int *sNumCall
 	// sort polygons
 	//CONS_Printf("qsort polys\n");
 	//*sSortTime = I_GetTimeMicros();
+#ifdef _PS3
+	PS3_Perf_Begin(PS3_PERF_BATCHSORT);
+#endif
 	if (gl_allowshaders)
 		qsort(polygonIndexArray, polygonArraySize, sizeof(unsigned int), comparePolygons);
 	else
 		qsort(polygonIndexArray, polygonArraySize, sizeof(unsigned int), comparePolygonsNoShaders);
+#ifdef _PS3
+	PS3_Perf_End(PS3_PERF_BATCHSORT);
+#endif
 	//*sSortTime = I_GetTimeMicros() - *sSortTime;
 	//CONS_Printf("sort done\n");
 	// sort order
@@ -2058,13 +2103,17 @@ EXPORT void HWRAPI(RenderBatches) (int *sNumPolys, int *sNumVerts, int *sNumCall
 	SetBlend(currentPolyFlags);
 
 	//CONS_Printf("first pointers to ogl\n");
+#ifndef _PS3
 	pglVertexPointer(3, GL_FLOAT, sizeof(FOutVector), &finalVertexArray[0].x);
 	pglTexCoordPointer(2, GL_FLOAT, sizeof(FOutVector), &finalVertexArray[0].s);
+#endif
 
 	while (1)// note: remember handling notexture polyflag as having texture number 0 (also in comparePolygons)
 	{
+#ifndef _PS3
 		int firstIndex;
 		int lastIndex;
+#endif
 
 		boolean stopFlag = false;
 		boolean changeState = false;
@@ -2091,6 +2140,35 @@ EXPORT void HWRAPI(RenderBatches) (int *sNumPolys, int *sNumVerts, int *sNumCall
 
 		int index = polygonIndexArray[polygonReadPos++];
 		int numVerts = polygonArray[index].numVerts;
+#ifdef _PS3
+		// 16-bit indices in ps3gl_DrawFans: flush before the batch would pass 65535 vertices
+		if (numFans && fanVerts + numVerts > 65535)
+		{
+			ps3gl_DrawFans(&unsortedVertexArray[0].x, sizeof(FOutVector), ps3FanFirst, ps3FanCount, numFans, fanVerts);
+			(*sNumCalls)++;
+			*sNumVerts += finalIndexWritePos;
+			numFans = 0;
+			fanVerts = 0;
+			finalIndexWritePos = 0;
+		}
+		if (numFans == ps3FanAlloc)
+		{
+			uint32_t *new_first, *new_count;
+			ps3FanAlloc *= 2;
+			new_first = malloc(ps3FanAlloc * sizeof(uint32_t));
+			new_count = malloc(ps3FanAlloc * sizeof(uint32_t));
+			memcpy(new_first, ps3FanFirst, numFans * sizeof(uint32_t));
+			memcpy(new_count, ps3FanCount, numFans * sizeof(uint32_t));
+			free(ps3FanFirst);
+			free(ps3FanCount);
+			ps3FanFirst = new_first;
+			ps3FanCount = new_count;
+		}
+		ps3FanFirst[numFans] = polygonArray[index].vertsIndex;
+		ps3FanCount[numFans++] = numVerts;
+		fanVerts += numVerts;
+		finalIndexWritePos += numVerts >= 3 ? 3 * (numVerts - 2) : 0;
+#else
 		// before writing, check if there is enough room
 		// using 'while' instead of 'if' here makes sure that there will *always* be enough room.
 		// probably never will this loop run more than once though
@@ -2128,6 +2206,7 @@ EXPORT void HWRAPI(RenderBatches) (int *sNumPolys, int *sNumVerts, int *sNumCall
 			finalVertexIndexArray[finalIndexWritePos++] = finalVertexWritePos - 1;
 			finalVertexIndexArray[finalIndexWritePos++] = finalVertexWritePos++;
 		}
+#endif
 
 		if (polygonReadPos >= polygonArraySize)
 		{
@@ -2184,6 +2263,7 @@ EXPORT void HWRAPI(RenderBatches) (int *sNumPolys, int *sNumVerts, int *sNumCall
 
 		if (changeState || stopFlag)
 		{
+#ifndef _PS3
 			if (needRebind)
 			{
 				//CONS_Printf("rebind\n");
@@ -2191,15 +2271,24 @@ EXPORT void HWRAPI(RenderBatches) (int *sNumPolys, int *sNumVerts, int *sNumCall
 				pglTexCoordPointer(2, GL_FLOAT, sizeof(FOutVector), &finalVertexArray[0].s);
 				needRebind = false;
 			}
+#endif
 			//CONS_Printf("exec draw call\n");
 			// execute draw call
+#ifdef _PS3
+			ps3gl_DrawFans(&unsortedVertexArray[0].x, sizeof(FOutVector), ps3FanFirst, ps3FanCount, numFans, fanVerts);
+			numFans = 0;
+			fanVerts = 0;
+#else
 			pglDrawElements(GL_TRIANGLES, finalIndexWritePos, GL_UNSIGNED_INT, finalVertexIndexArray);
+#endif
 			//CONS_Printf("draw call done\n");
 			// update stats
 			(*sNumCalls)++;
 			*sNumVerts += finalIndexWritePos;
 			// reset write positions
+#ifndef _PS3
 			finalVertexWritePos = 0;
+#endif
 			finalIndexWritePos = 0;
 		}
 		else continue;
@@ -2312,6 +2401,9 @@ EXPORT void HWRAPI(RenderBatches) (int *sNumPolys, int *sNumVerts, int *sNumCall
 // -----------------+
 EXPORT void HWRAPI(DrawPolygon) (FSurfaceInfo *pSurf, FOutVector *pOutVerts, FUINT iNumPts, FBITFIELD PolyFlags)
 {
+#ifdef _PS3
+	PS3_Perf_Begin(PS3_PERF_GLPOLY);
+#endif
 	if (gl_batching)
 	{
 		//CONS_Printf("Batched DrawPolygon\n");
@@ -2406,6 +2498,9 @@ EXPORT void HWRAPI(DrawPolygon) (FSurfaceInfo *pSurf, FOutVector *pOutVerts, FUI
 		if (PolyFlags & PF_ForceWrapY)
 			Clamp2D(GL_TEXTURE_WRAP_T);
 	}
+#ifdef _PS3
+	PS3_Perf_End(PS3_PERF_GLPOLY);
+#endif
 }
 
 // Sky dome code, taken/backported from SRB2
@@ -2899,13 +2994,180 @@ static void CreateModelVBOTiny(mesh_t *mesh, tinyframe_t *frame)
 	pglBindBuffer(GL_ARRAY_BUFFER, 0);
 }
 
+#ifdef _PS3
+// ps3gl VRAM handles per mesh; uv and index buffers are shared by all frames of the mesh.
+typedef struct
+{
+	const mesh_t *mesh;
+	uint32_t uv;
+	uint32_t idx;
+} ps3ModelMesh_t;
+
+#define PS3_MODEL_MESH_MAX 2048
+static ps3ModelMesh_t ps3ModelMeshes[PS3_MODEL_MESH_MAX];
+static uint32_t ps3NumModelMeshes = 0;
+
+static ps3ModelMesh_t *PS3FindModelMesh(const mesh_t *mesh)
+{
+	uint32_t k;
+	for (k = 0; k < ps3NumModelMeshes; k++)
+	{
+		if (ps3ModelMeshes[k].mesh == mesh)
+			return &ps3ModelMeshes[k];
+	}
+	return NULL;
+}
+
+static void PS3ClearModelMesh(const mesh_t *mesh)
+{
+	ps3ModelMesh_t *entry = PS3FindModelMesh(mesh);
+	if (entry)
+		*entry = ps3ModelMeshes[--ps3NumModelMeshes];
+}
+
+static void PS3ClearFrameHandles(mesh_t *mesh)
+{
+	int j;
+	for (j = 0; j < mesh->numFrames; j++)
+	{
+		if (mesh->frames)
+			mesh->frames[j].vboID = 0;
+		if (mesh->tinyframes)
+			mesh->tinyframes[j].vboID = 0;
+	}
+}
+
+// Any failed upload leaves the mesh unmapped with vboIDs 0, so DrawModelEx uses the CPU path.
+static void CreateModelMeshVBOsPS3(mesh_t *mesh)
+{
+	boolean tiny = (mesh->tinyframes != NULL);
+	int nverts = tiny ? mesh->numVertices : mesh->numTriangles * 3;
+	int j, k;
+	uint32_t uv, idx = 0;
+	float *tmp;
+
+	PS3ClearModelMesh(mesh);
+	PS3ClearFrameHandles(mesh);
+
+	if (ps3NumModelMeshes >= PS3_MODEL_MESH_MAX || !mesh->uvs)
+		return;
+	if (tiny ? !mesh->indices : !mesh->frames)
+		return;
+	// Non-indexed draw reads numTriangles * 3 vertices, which the frame arrays must cover
+	if (!tiny && mesh->numVertices < mesh->numTriangles * 3)
+		return;
+
+	uv = ps3gl_ModelUpload(mesh->uvs, nverts * 2 * sizeof(float));
+	if (uv == 0)
+		return;
+	if (tiny)
+	{
+		idx = ps3gl_ModelUpload(mesh->indices, mesh->numTriangles * 3 * sizeof(unsigned short));
+		if (idx == 0)
+			return;
+	}
+
+	tmp = (float*)malloc(nverts * 4 * sizeof(float));
+	if (!tmp)
+		return;
+
+	for (j = 0; j < mesh->numFrames; j++)
+	{
+		uint32_t handle;
+
+		for (k = 0; k < nverts; k++)
+		{
+			float *dst = &tmp[k * 4];
+			if (tiny)
+			{
+				short *src = &mesh->tinyframes[j].vertices[k * 3];
+				dst[0] = (float)src[0];
+				dst[1] = (float)src[1];
+				dst[2] = (float)src[2];
+			}
+			else
+			{
+				float *src = &mesh->frames[j].vertices[k * 3];
+				dst[0] = src[0];
+				dst[1] = src[1];
+				dst[2] = src[2];
+			}
+			dst[3] = 1.0f;
+		}
+
+		handle = ps3gl_ModelUpload(tmp, nverts * 4 * sizeof(float));
+		if (handle == 0)
+			break;
+
+		if (tiny)
+			mesh->tinyframes[j].vboID = handle;
+		else
+			mesh->frames[j].vboID = handle;
+	}
+
+	free(tmp);
+
+	if (j < mesh->numFrames)
+	{
+		PS3ClearFrameHandles(mesh);
+		return;
+	}
+
+	ps3ModelMeshes[ps3NumModelMeshes].mesh = mesh;
+	ps3ModelMeshes[ps3NumModelMeshes].uv = uv;
+	ps3ModelMeshes[ps3NumModelMeshes].idx = idx;
+	ps3NumModelMeshes++;
+}
+
+// Returns false when the mesh is not in VRAM, so the caller runs the CPU path.
+static boolean DrawModelMeshPS3(mesh_t *mesh, boolean tiny, INT32 frameIndex, INT32 nextFrameIndex, float pol)
+{
+	const ps3ModelMesh_t *entry = PS3FindModelMesh(mesh);
+	uint32_t pos0, pos1;
+
+	if (!entry)
+		return false;
+
+	if (tiny)
+	{
+		tinyframe_t *frame = &mesh->tinyframes[frameIndex % mesh->numFrames];
+		tinyframe_t *nextframe = NULL;
+
+		if (nextFrameIndex != -1)
+			nextframe = &mesh->tinyframes[nextFrameIndex % mesh->numFrames];
+
+		if (!frame->vboID || (nextframe && !nextframe->vboID))
+			return false;
+
+		pos0 = frame->vboID;
+		pos1 = (nextframe && fpclassify(pol) != FP_ZERO) ? nextframe->vboID : pos0;
+	}
+	else
+	{
+		mdlframe_t *frame = &mesh->frames[frameIndex % mesh->numFrames];
+		mdlframe_t *nextframe = NULL;
+
+		if (nextFrameIndex != -1)
+			nextframe = &mesh->frames[nextFrameIndex % mesh->numFrames];
+
+		if (!frame->vboID || (nextframe && !nextframe->vboID))
+			return false;
+
+		pos0 = frame->vboID;
+		pos1 = (nextframe && fpclassify(pol) != FP_ZERO) ? nextframe->vboID : pos0;
+	}
+
+	return ps3gl_DrawModelMesh(pos0, pos1, entry->uv, entry->idx, mesh->numTriangles * 3,
+		(pos1 != pos0) ? pol : 0.0f) != 0;
+}
+#endif
+
 EXPORT void HWRAPI(CreateModelVBOs) (model_t *model)
 {
 	int i;
 #ifdef _PS3
-	// ps3gl buffers live in main memory, so a VBO per frame would only duplicate the frame data.
-	(void)model;
-	(void)i;
+	for (i = 0; i < model->numMeshes; i++)
+		CreateModelMeshVBOsPS3(&model->meshes[i]);
 	return;
 #endif
 	for (i = 0; i < model->numMeshes; i++)
@@ -3042,6 +3304,11 @@ static void DrawModelEx(model_t *model, INT32 frameIndex, float duration, float 
 	for (i = 0; i < model->numMeshes; i++)
 	{
 		mesh_t *mesh = &model->meshes[i];
+
+#ifdef _PS3
+		if (DrawModelMeshPS3(mesh, useTinyFrames, frameIndex, nextFrameIndex, pol))
+			continue;
+#endif
 
 		if (useTinyFrames)
 		{

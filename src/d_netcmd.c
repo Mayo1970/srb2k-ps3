@@ -49,6 +49,9 @@
 #include "m_anigif.h"
 #include "k_kart.h" // SRB2kart
 #include "y_inter.h"
+#ifdef _PS3
+#include "ps3/ps3_perf.h"
+#endif
 
 #ifdef NETGAME_DEVMODE
 #define CV_RESTRICT CV_NETVAR
@@ -838,6 +841,7 @@ void D_RegisterClientCommands(void)
 	// register these so it is saved to config
 #ifdef _PS3
 	D_SetPS3PlayerNameDefault();
+	CV_RegisterVar(&cv_ps3perf);
 #endif
 	CV_RegisterVar(&cv_playername);
 	CV_RegisterVar(&cv_playercolor);

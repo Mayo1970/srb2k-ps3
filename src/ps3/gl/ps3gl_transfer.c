@@ -20,6 +20,7 @@ static int      s_transfer_label_ready;
 
 void ps3gl_SetColorTarget(uint32_t offset, uint32_t pitch, uint32_t width, uint32_t height)
 {
+    ps3gl_flush_pending();
     s_rt_offset = offset;
     s_rt_pitch  = pitch;
     s_rt_width  = width;
@@ -30,12 +31,14 @@ void ps3gl_SetColorTarget(uint32_t offset, uint32_t pitch, uint32_t width, uint3
 /* The buffer just queued for flip; all display buffers share the back buffer's pitch and size. */
 void ps3gl_SetFrontTarget(uint32_t offset)
 {
+    ps3gl_flush_pending();
     s_front_offset = offset;
     s_front_valid  = 1;
 }
 
 void ps3gl_ReadBuffer(GLenum mode)
 {
+    ps3gl_flush_pending();
     s_read_front = (mode == GL_FRONT);
 }
 
@@ -81,6 +84,7 @@ static void transfer_lines(gcmContextData *ctx, uint8_t mode, uint32_t dst, uint
 void ps3gl_copy_color_rows(ps3gl_texture_t *t, GLint xoff, GLint yoff,
                            GLint x, GLint y, GLsizei w, GLsizei h)
 {
+    ps3gl_flush_pending();
     gcmContextData *ctx = ps3gl_get_ctx();
     uint32_t tpitch, src_base;
 
@@ -126,6 +130,7 @@ void ps3gl_copy_color_rows(ps3gl_texture_t *t, GLint xoff, GLint yoff,
 void ps3gl_ReadPixels(GLint x, GLint y, GLsizei w, GLsizei h,
                       GLenum format, GLenum type, void *pixels)
 {
+    ps3gl_flush_pending();
     gcmContextData *ctx = ps3gl_get_ctx();
     volatile uint32_t *label;
     uint8_t *bounce, *out = (uint8_t *)pixels;

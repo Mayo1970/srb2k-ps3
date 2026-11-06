@@ -11,6 +11,7 @@
 
 #include "ps3_rsx.h"
 #include "ps3_platform.h"
+#include "ps3_perf.h"
 #include "gl/ps3gl.h"
 
 
@@ -195,6 +196,8 @@ static void PS3_RSX_WaitFlips(int require_all)
 {
 	int waited = 0;
 	int warned = 0;
+
+	PS3_Perf_Begin(PS3_PERF_FLIP);
 	while ((int)(ps3_flip_queued - ps3_flip_completed) > (require_all ? 0 : RSX_FB_COUNT - 2))
 	{
 		usleep(100);
@@ -208,6 +211,7 @@ static void PS3_RSX_WaitFlips(int require_all)
 			waited = 0;
 		}
 	}
+	PS3_Perf_End(PS3_PERF_FLIP);
 }
 
 void PS3_RSX_WaitIdle(void)

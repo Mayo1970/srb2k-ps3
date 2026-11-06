@@ -69,6 +69,7 @@ int	snprintf(char *str, size_t n, const char *fmt, ...);
 #include "d_netfil.h"
 #ifdef _PS3
 #include "ps3/ps3_platform.h"
+#include "ps3/ps3_perf.h"
 #endif
 #include "m_cheat.h"
 #include "y_inter.h"
@@ -724,7 +725,13 @@ void D_SRB2Loop(void)
 				realtics = 1;
 
 			// process tics (but maybe not if realtic == 0)
+#ifdef _PS3
+			PS3_Perf_Begin(PS3_PERF_TIC);
+#endif
 			TryRunTics(realtics);
+#ifdef _PS3
+			PS3_Perf_End(PS3_PERF_TIC);
+#endif
 
 			if (lastdraw || singletics || gametic > rendergametic)
 			{
@@ -766,7 +773,13 @@ void D_SRB2Loop(void)
 
 		if (interp || doDisplay)
 		{
+#ifdef _PS3
+			PS3_Perf_Begin(PS3_PERF_DRAW);
+#endif
 			D_Display();
+#ifdef _PS3
+			PS3_Perf_End(PS3_PERF_DRAW);
+#endif
 		}
 
 		// Only take screenshots after drawing.
@@ -776,7 +789,13 @@ void D_SRB2Loop(void)
 			M_DoScreenShot();
 
 		// consoleplayer -> displayplayers (hear sounds from viewpoint)
+#ifdef _PS3
+		PS3_Perf_Begin(PS3_PERF_SOUND);
+#endif
 		S_UpdateSounds(); // move positional sounds
+#ifdef _PS3
+		PS3_Perf_End(PS3_PERF_SOUND);
+#endif
 
 		// check for media change, loop music..
 		I_UpdateCD();
@@ -786,7 +805,13 @@ void D_SRB2Loop(void)
 #endif
 
 #ifdef HAVE_BLUA
+#ifdef _PS3
+		PS3_Perf_Begin(PS3_PERF_LUA);
+#endif
 		LUA_Step();
+#ifdef _PS3
+		PS3_Perf_End(PS3_PERF_LUA);
+#endif
 #endif
 
 #ifdef HAVE_DISCORDRPC
@@ -807,13 +832,22 @@ void D_SRB2Loop(void)
 
 			if (elapsed > 0 && (INT64)capbudget > elapsed && !vsync_with_match_refresh)
 			{
+#ifdef _PS3
+				PS3_Perf_Begin(PS3_PERF_SLEEP);
+#endif
 				I_SleepDuration(capbudget - (finishprecise - enterprecise));
+#ifdef _PS3
+				PS3_Perf_End(PS3_PERF_SLEEP);
+#endif
 			}
 		}
 		// Capture the time once more to get the real delta time.
 		finishprecise = I_GetPreciseTime();
 		deltasecs = (double)((INT64)(finishprecise - enterprecise)) / I_GetPrecisePrecision();
 		deltatics = deltasecs * NEWTICRATE;
+#ifdef _PS3
+		PS3_Perf_FrameEnd();
+#endif
 	}
 }
 

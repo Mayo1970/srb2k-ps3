@@ -28,6 +28,7 @@
 #include "ps3_input.h"
 #include "ps3_osk.h"
 #include "ps3_udplog.h"
+#include "ps3_filewriter.h"
 
 extern volatile int ps3_running;
 extern event_t events[MAXEVENTS];
@@ -204,7 +205,7 @@ void I_OutputMsg(const char *format, ...)
 	va_end(args);
 	fputs(message, stdout);
 	fflush(stdout);
-#ifdef PS3_DEBUG
+#if defined(PS3_DEBUG) || defined(PS3_PROFILE)
 	PS3_UDPLog_Send(message);
 #endif
 #ifdef LOGMESSAGES
@@ -262,6 +263,7 @@ static void shutdown_game(void)
 
 void I_Quit(void)
 {
+	PS3_FileWriter_Flush();
 	if (!shutdowning)
 	{
 		save_game_state();
@@ -282,6 +284,7 @@ void I_Error(const char *format, ...)
 	va_end(args);
 	I_OutputMsg("\nI_Error(): %s\n", message);
 	ps3_log(message);
+	PS3_FileWriter_Flush();
 	snprintf(path, sizeof path, "%s/error.txt", ps3_data_root);
 	file = fopen(path, "w");
 	if (file)

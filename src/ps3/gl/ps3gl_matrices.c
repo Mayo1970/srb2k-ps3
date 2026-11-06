@@ -48,6 +48,7 @@ static void mat4_transpose(float *out, const float *in)
 
 void ps3gl_matrices_init(void)
 {
+    ps3gl_flush_pending();
     ps3gl.mv.depth = 0;
     ps3gl.mv.dirty = 1;
     memcpy(ps3gl.mv.stack[0], ps3gl_identity, sizeof(ps3gl_identity));
@@ -63,11 +64,13 @@ void ps3gl_matrices_init(void)
 
 void ps3gl_MatrixMode(GLenum mode)
 {
+    ps3gl_flush_pending();
     ps3gl.matrix_mode = mode;
 }
 
 void ps3gl_LoadIdentity(void)
 {
+    ps3gl_flush_pending();
     float *m = current_matrix();
     memcpy(m, ps3gl_identity, 64);
     current_stack()->dirty = 1;
@@ -75,6 +78,7 @@ void ps3gl_LoadIdentity(void)
 
 void ps3gl_LoadMatrixf(const GLfloat *mat)
 {
+    ps3gl_flush_pending();
     float *m = current_matrix();
     memcpy(m, mat, 64);
     current_stack()->dirty = 1;
@@ -82,6 +86,7 @@ void ps3gl_LoadMatrixf(const GLfloat *mat)
 
 void ps3gl_MultMatrixf(const GLfloat *mat)
 {
+    ps3gl_flush_pending();
     float *m = current_matrix();
     mat4_mul(m, m, mat);
     current_stack()->dirty = 1;
@@ -89,6 +94,7 @@ void ps3gl_MultMatrixf(const GLfloat *mat)
 
 void ps3gl_MultMatrixd(const GLdouble *mat)
 {
+    ps3gl_flush_pending();
     float m[16];
     for (int i = 0; i < 16; i++)
         m[i] = (float)mat[i];
@@ -97,6 +103,7 @@ void ps3gl_MultMatrixd(const GLdouble *mat)
 
 void ps3gl_PushMatrix(void)
 {
+    ps3gl_flush_pending();
     ps3gl_matstack_t *s = current_stack();
     if (s->depth < PS3GL_MAX_MATRIX_STACK - 1) {
         memcpy(s->stack[s->depth + 1], s->stack[s->depth], 64);
@@ -106,6 +113,7 @@ void ps3gl_PushMatrix(void)
 
 void ps3gl_PopMatrix(void)
 {
+    ps3gl_flush_pending();
     ps3gl_matstack_t *s = current_stack();
     if (s->depth > 0) {
         s->depth--;
@@ -116,6 +124,7 @@ void ps3gl_PopMatrix(void)
 void ps3gl_Ortho(GLdouble l, GLdouble r, GLdouble b, GLdouble t,
                  GLdouble n, GLdouble f)
 {
+    ps3gl_flush_pending();
     float ortho[16];
     memset(ortho, 0, sizeof(ortho));
     ortho[0]  =  2.0f / (float)(r - l);
@@ -134,6 +143,7 @@ void ps3gl_Ortho(GLdouble l, GLdouble r, GLdouble b, GLdouble t,
 void ps3gl_Frustum(GLdouble l, GLdouble r, GLdouble b, GLdouble t,
                    GLdouble n, GLdouble f)
 {
+    ps3gl_flush_pending();
     float frus[16];
     memset(frus, 0, sizeof(frus));
     float nn = (float)n;
@@ -152,6 +162,7 @@ void ps3gl_Frustum(GLdouble l, GLdouble r, GLdouble b, GLdouble t,
 
 void ps3gl_Translatef(GLfloat x, GLfloat y, GLfloat z)
 {
+    ps3gl_flush_pending();
     float tr[16];
     memcpy(tr, ps3gl_identity, sizeof(tr));
     tr[12] = x;
@@ -165,6 +176,7 @@ void ps3gl_Translatef(GLfloat x, GLfloat y, GLfloat z)
 
 void ps3gl_Scalef(GLfloat x, GLfloat y, GLfloat z)
 {
+    ps3gl_flush_pending();
     float sc[16];
     memset(sc, 0, sizeof(sc));
     sc[0]  = x;
@@ -179,6 +191,7 @@ void ps3gl_Scalef(GLfloat x, GLfloat y, GLfloat z)
 
 void ps3gl_Rotatef(GLfloat angle, GLfloat x, GLfloat y, GLfloat z)
 {
+    ps3gl_flush_pending();
     float rad = angle * (float)(M_PI / 180.0);
     float c = cosf(rad), s = sinf(rad);
     float len = sqrtf(x*x + y*y + z*z);

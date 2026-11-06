@@ -1,0 +1,42 @@
+/* Model variant of kart_vp.vcg: the RSX lerps pos0 -> pos1 so the PPE no longer interpolates per draw.
+ * Outputs match kart_vp.vcg, so every Kart fragment program works with both. */
+
+void main(
+    float4 pos0 : ATTR0,
+    float4 pos1 : ATTR1,
+    float2 tc0  : ATTR8,
+
+    uniform float4x4 mvp,
+    uniform float4   poly_color,
+    uniform float4   tint_color,
+    uniform float4   fade_color,
+    uniform float4   light_params,
+    uniform float4   model_params,
+    uniform float4   model_color,
+
+    out float4 oPosition : POSITION,
+    out float4 oColor    : COLOR0,
+    out float2 oTc0      : TEXCOORD0,
+    out float2 oTc1      : TEXCOORD1,
+    out float4 oPoly     : TEXCOORD2,
+    out float4 oTint     : TEXCOORD3,
+    out float4 oFade     : TEXCOORD4,
+    out float4 oLight    : TEXCOORD5,
+    out float  oDepth    : TEXCOORD6
+)
+{
+    /* w is 1 in both frames, so the lerp keeps w = 1 without a literal constant. */
+    float4 position = pos0 + model_params.x * (pos1 - pos0);
+    float4 clip = mul(mvp, position);
+
+    oPosition = clip;
+    oColor    = model_color;
+    oTc0      = tc0;
+    oTc1      = tc0;
+    oPoly     = poly_color;
+    oTint     = tint_color;
+    oFade     = fade_color;
+    oLight    = light_params;
+    /* Twice GLSL gl_FragCoord.z / gl_FragCoord.w; the FP halves it. Linear in eye space. */
+    oDepth    = clip.z + clip.w;
+}

@@ -103,11 +103,12 @@ static void enable_disable(GLenum cap, int val)
     }
 }
 
-void ps3gl_Enable(GLenum cap)  { enable_disable(cap, 1); }
-void ps3gl_Disable(GLenum cap) { enable_disable(cap, 0); }
+void ps3gl_Enable(GLenum cap)  { ps3gl_flush_pending(); enable_disable(cap, 1); }
+void ps3gl_Disable(GLenum cap) { ps3gl_flush_pending(); enable_disable(cap, 0); }
 
 void ps3gl_BlendFunc(GLenum sfactor, GLenum dfactor)
 {
+    ps3gl_flush_pending();
     ps3gl.rs.blend_src = gl_to_gcm_blend(sfactor);
     ps3gl.rs.blend_dst = gl_to_gcm_blend(dfactor);
     ps3gl.dirty |= PS3GL_DIRTY_BLEND;
@@ -115,6 +116,7 @@ void ps3gl_BlendFunc(GLenum sfactor, GLenum dfactor)
 
 void ps3gl_AlphaFunc(GLenum func, GLclampf ref)
 {
+    ps3gl_flush_pending();
     ps3gl.rs.alpha_func = gl_to_gcm_cmpfunc(func);
     ps3gl.rs.alpha_ref  = (uint32_t)(ref * 255.0f + 0.5f);
     if (ps3gl.rs.alpha_ref > 255) ps3gl.rs.alpha_ref = 255;
@@ -123,18 +125,21 @@ void ps3gl_AlphaFunc(GLenum func, GLclampf ref)
 
 void ps3gl_DepthFunc(GLenum func)
 {
+    ps3gl_flush_pending();
     ps3gl.rs.depth_func = gl_to_gcm_cmpfunc(func);
     ps3gl.dirty |= PS3GL_DIRTY_DEPTH;
 }
 
 void ps3gl_DepthMask(GLboolean flag)
 {
+    ps3gl_flush_pending();
     ps3gl.rs.depth_mask = flag ? 1 : 0;
     ps3gl.dirty |= PS3GL_DIRTY_DEPTH;
 }
 
 void ps3gl_DepthRange(GLclampd n, GLclampd f)
 {
+    ps3gl_flush_pending();
     ps3gl.rs.depth_near = (float)n;
     ps3gl.rs.depth_far  = (float)f;
     ps3gl.dirty |= PS3GL_DIRTY_VIEWPORT;
@@ -142,6 +147,7 @@ void ps3gl_DepthRange(GLclampd n, GLclampd f)
 
 void ps3gl_ColorMask(GLboolean r, GLboolean g, GLboolean b, GLboolean a)
 {
+    ps3gl_flush_pending();
     ps3gl.rs.color_mask_r = r;
     ps3gl.rs.color_mask_g = g;
     ps3gl.rs.color_mask_b = b;
@@ -151,6 +157,7 @@ void ps3gl_ColorMask(GLboolean r, GLboolean g, GLboolean b, GLboolean a)
 
 void ps3gl_CullFace(GLenum mode)
 {
+    ps3gl_flush_pending();
     switch (mode) {
     case GL_FRONT:          ps3gl.rs.cull_face = GCM_CULL_FRONT; break;
     case GL_BACK:           ps3gl.rs.cull_face = GCM_CULL_BACK; break;
@@ -162,12 +169,14 @@ void ps3gl_CullFace(GLenum mode)
 
 void ps3gl_FrontFace(GLenum mode)
 {
+    ps3gl_flush_pending();
     ps3gl.rs.front_face = (mode == GL_CW) ? GCM_FRONTFACE_CW : GCM_FRONTFACE_CCW;
     ps3gl.dirty |= PS3GL_DIRTY_CULL;
 }
 
 void ps3gl_Scissor(GLint x, GLint y, GLsizei w, GLsizei h)
 {
+    ps3gl_flush_pending();
     /* Same GL→RSX Y conversion as ps3gl_Viewport. */
     int rsx_y = (int)ps3gl.screen_h - y - (int)h;
 
@@ -180,6 +189,7 @@ void ps3gl_Scissor(GLint x, GLint y, GLsizei w, GLsizei h)
 
 void ps3gl_Viewport(GLint x, GLint y, GLsizei w, GLsizei h)
 {
+    ps3gl_flush_pending();
     /* ioq3 viewport Y is GL-convention (Y=0 at bottom); RSX framebuffer has Y=0 at top --
      * convert with rsx_y = screen_h - gl_y - h. No-op for full-screen viewports (y=0, h=screen_h). */
     int rsx_y = (int)ps3gl.screen_h - y - (int)h;
@@ -193,6 +203,7 @@ void ps3gl_Viewport(GLint x, GLint y, GLsizei w, GLsizei h)
 
 void ps3gl_ShadeModel(GLenum mode)
 {
+    ps3gl_flush_pending();
     ps3gl.rs.shade_model = (mode == GL_FLAT) ? GCM_SHADE_MODEL_FLAT
                                              : GCM_SHADE_MODEL_SMOOTH;
     ps3gl.dirty |= PS3GL_DIRTY_SHADE;
@@ -200,6 +211,7 @@ void ps3gl_ShadeModel(GLenum mode)
 
 void ps3gl_PolygonOffset(GLfloat factor, GLfloat units)
 {
+    ps3gl_flush_pending();
     ps3gl.rs.polyoffset_factor = factor;
     ps3gl.rs.polyoffset_units  = units;
     ps3gl.dirty |= PS3GL_DIRTY_POLYOFFSET;
@@ -207,12 +219,14 @@ void ps3gl_PolygonOffset(GLfloat factor, GLfloat units)
 
 void ps3gl_PolygonMode(GLenum face, GLenum mode)
 {
+    ps3gl_flush_pending();
     (void)face; (void)mode;
     /* RSX supports polygon modes but Q3 only uses GL_FILL */
 }
 
 void ps3gl_StencilFunc(GLenum func, GLint ref, GLuint mask)
 {
+    ps3gl_flush_pending();
     ps3gl.rs.stencil_func = gl_to_gcm_cmpfunc(func);
     ps3gl.rs.stencil_ref  = (uint32_t)ref;
     ps3gl.rs.stencil_mask = mask;
@@ -221,22 +235,25 @@ void ps3gl_StencilFunc(GLenum func, GLint ref, GLuint mask)
 
 void ps3gl_StencilMask(GLuint mask)
 {
+    ps3gl_flush_pending();
     ps3gl.rs.stencil_writemask = mask;
     ps3gl.dirty |= PS3GL_DIRTY_STENCIL;
 }
 
 void ps3gl_StencilOp(GLenum fail, GLenum zfail, GLenum zpass)
 {
+    ps3gl_flush_pending();
     ps3gl.rs.stencil_fail  = gl_to_gcm_stencilop(fail);
     ps3gl.rs.stencil_zfail = gl_to_gcm_stencilop(zfail);
     ps3gl.rs.stencil_zpass = gl_to_gcm_stencilop(zpass);
     ps3gl.dirty |= PS3GL_DIRTY_STENCIL;
 }
 
-void ps3gl_LineWidth(GLfloat width)  { (void)width; }
+void ps3gl_LineWidth(GLfloat width)  { ps3gl_flush_pending(); (void)width; }
 
 void ps3gl_ClipPlane(GLenum plane, const GLdouble *eq)
 {
+    ps3gl_flush_pending();
     /* Intentional no-op: Q3's portal renderer uses ps3gl_SetWorldClipPlane
      * instead, which stores the plane in world space for correct evaluation. */
     (void)plane; (void)eq;
@@ -244,6 +261,7 @@ void ps3gl_ClipPlane(GLenum plane, const GLdouble *eq)
 
 void ps3gl_SetWorldClipPlane(float nx, float ny, float nz, float dist)
 {
+    ps3gl_flush_pending();
     ps3gl.clip_plane[0] = nx;
     ps3gl.clip_plane[1] = ny;
     ps3gl.clip_plane[2] = nz;
@@ -254,6 +272,7 @@ void ps3gl_SetWorldClipPlane(float nx, float ny, float nz, float dist)
 
 void ps3gl_ClearColor(GLclampf r, GLclampf g, GLclampf b, GLclampf a)
 {
+    ps3gl_flush_pending();
     uint32_t ri = (uint32_t)(r * 255.0f);
     uint32_t gi = (uint32_t)(g * 255.0f);
     uint32_t bi = (uint32_t)(b * 255.0f);
@@ -263,16 +282,19 @@ void ps3gl_ClearColor(GLclampf r, GLclampf g, GLclampf b, GLclampf a)
 
 void ps3gl_ClearDepth(GLclampd depth)
 {
+    ps3gl_flush_pending();
     ps3gl.rs.clear_depth = (float)depth;
 }
 
 void ps3gl_ClearStencil(GLint s)
 {
+    ps3gl_flush_pending();
     ps3gl.rs.clear_stencil = (uint32_t)s;
 }
 
 void ps3gl_Clear(GLbitfield mask)
 {
+    ps3gl_flush_pending();
     gcmContextData *ctx = ps3gl_get_ctx();
     if (!ctx) return;
     uint32_t gcm_mask = 0;
@@ -316,12 +338,12 @@ void ps3gl_GetIntegerv(GLenum pname, GLint *params)
 }
 
 /* Fixed-function fog and lighting are never enabled by SRB2Kart; its fog is in the shaders. */
-void ps3gl_Fogf(GLenum pname, GLfloat param) { (void)pname; (void)param; }
-void ps3gl_Fogfv(GLenum pname, const GLfloat *params) { (void)pname; (void)params; }
-void ps3gl_Lightfv(GLenum light, GLenum pname, GLfloat *params) { (void)light; (void)pname; (void)params; }
-void ps3gl_LightModelfv(GLenum pname, GLfloat *params) { (void)pname; (void)params; }
-void ps3gl_Materialfv(GLint face, GLenum pname, GLfloat *params) { (void)face; (void)pname; (void)params; }
-void ps3gl_Materiali(GLint face, GLenum pname, GLint param) { (void)face; (void)pname; (void)param; }
+void ps3gl_Fogf(GLenum pname, GLfloat param) { ps3gl_flush_pending(); (void)pname; (void)param; }
+void ps3gl_Fogfv(GLenum pname, const GLfloat *params) { ps3gl_flush_pending(); (void)pname; (void)params; }
+void ps3gl_Lightfv(GLenum light, GLenum pname, GLfloat *params) { ps3gl_flush_pending(); (void)light; (void)pname; (void)params; }
+void ps3gl_LightModelfv(GLenum pname, GLfloat *params) { ps3gl_flush_pending(); (void)pname; (void)params; }
+void ps3gl_Materialfv(GLint face, GLenum pname, GLfloat *params) { ps3gl_flush_pending(); (void)face; (void)pname; (void)params; }
+void ps3gl_Materiali(GLint face, GLenum pname, GLint param) { ps3gl_flush_pending(); (void)face; (void)pname; (void)param; }
 
 const GLubyte *ps3gl_GetString(GLenum name)
 {
@@ -360,11 +382,12 @@ void ps3gl_GetBooleanv(GLenum pname, GLboolean *params)
 
 void ps3gl_states_init(void)
 {
+    ps3gl_flush_pending();
     /* Push full state to RSX on first frame */
     ps3gl.dirty = PS3GL_DIRTY_ALL;
 }
 
-void ps3gl_states_shutdown(void) {}
+void ps3gl_states_shutdown(void) { ps3gl_flush_pending(); }
 
 void ps3gl_apply_states(void)
 {

@@ -198,12 +198,20 @@ INT32 M_MapNumber(char first, char second)
 //                         FILE INPUT / OUTPUT
 // ==========================================================================
 
+#ifdef _PS3
+#include "ps3/ps3_filewriter.h"
+#endif
+
 // some libcs has no access function, make our own
 #if defined (_WIN32_WCE) || defined (_XBOX) || defined (_WII) || defined (_PS3)
 int access(const char *path, int amode)
 {
 	int accesshandle = -1;
 	FILE *handle = NULL;
+#ifdef _PS3
+	if (PS3_FileWriter_Exists(path))
+		return 0;
+#endif
 	if (amode == 6) // W_OK|R_OK
 		handle = fopen(path, "r+");
 	else if (amode == 4) // R_OK
@@ -241,6 +249,11 @@ boolean FIL_WriteFile(char const *name, const void *source, size_t length)
 	FILE *handle = NULL;
 	size_t count;
 
+#ifdef _PS3
+	if (PS3_FileWriter_Write(name, source, length))
+		return true;
+#endif
+
 	//if (FIL_WriteFileOK(name))
 		handle = fopen(name, "w+b");
 
@@ -269,6 +282,14 @@ size_t FIL_ReadFileTag(char const *name, UINT8 **buffer, INT32 tag)
 	FILE *handle = NULL;
 	size_t count, length;
 	UINT8 *buf;
+
+#ifdef _PS3
+	{
+		size_t queued = PS3_FileWriter_Read(name, buffer, tag);
+		if (queued)
+			return queued;
+	}
+#endif
 
 	if (FIL_ReadFileOK(name))
 		handle = fopen(name, "rb");

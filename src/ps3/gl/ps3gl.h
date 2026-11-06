@@ -39,6 +39,9 @@
 /* poly_color, tint_color, fade_color, light_params; uniform location = slot * 4 + component */
 #define PS3GL_UNIFORM_SLOTS     4
 
+/* uniforms_uploaded_program value: no program's uniforms are in the VP constants */
+#define PS3GL_NO_PROGRAM        0xFFFFFFFFu
+
 /* Dirty flags */
 #define PS3GL_DIRTY_BLEND       0x0001u
 #define PS3GL_DIRTY_ALPHA       0x0002u
@@ -73,6 +76,19 @@ typedef struct {
 #pragma pack(pop)
 
 #define PS3GL_VERTEX_SIZE       sizeof(ps3gl_vertex_t)
+
+/* 24-byte Kart vertex: pos(12) + tc0(8) + color(4); the Kart programs never read w or tc1 */
+#pragma pack(push, 1)
+typedef struct {
+    float x, y, z;
+    float u0, v0;
+    uint32_t color;
+} ps3gl_vertex24_t;
+#pragma pack(pop)
+
+#define PS3GL_VERTEX24_SIZE     24
+/* Fails to compile if the packed layout ever stops matching PS3GL_VERTEX24_SIZE */
+typedef char ps3gl_vertex24_size_check[(sizeof(ps3gl_vertex24_t) == PS3GL_VERTEX24_SIZE) ? 1 : -1];
 
 /* Vertex attribute offsets */
 #define PS3GL_VATTR_POS_OFF     0
@@ -250,6 +266,11 @@ typedef struct {
     /* Kart programs: active_shader keys PS3GL_TENV_COUNT + fp index */
     ps3gl_shader_t      kart[PS3GL_KART_FP_COUNT];
     rsxProgramConst    *kart_uniform_const[PS3GL_UNIFORM_SLOTS];
+    /* Model VP for ps3gl_DrawModelMesh; its FP is taken from kart[] */
+    ps3gl_shader_t      kart_model;
+    rsxProgramConst    *kart_model_uniform_const[PS3GL_UNIFORM_SLOTS];
+    rsxProgramConst    *kart_model_params_const;
+    rsxProgramConst    *kart_model_color_const;
     ps3gl_program_t     programs[PS3GL_MAX_PROGRAMS];
     GLuint              current_program;          /* 0 = fixed function */
     GLuint              uniforms_uploaded_program; /* program whose uniforms are in the VP constants */
@@ -292,6 +313,8 @@ void ps3gl_apply_states(void);
 void ps3gl_apply_matrices(void);
 void ps3gl_apply_textures(void);
 void ps3gl_apply_shader(void);
+/* Binds the current Kart program's FP only; the model path binds its own VP. */
+void ps3gl_bind_program_fp(void);
 
 /* Vertex ring buffer */
 ps3gl_vertex_t *ps3gl_vring_alloc(int count, uint32_t *out_offset);
@@ -405,6 +428,13 @@ void ps3gl_UnlockArraysEXT(void);
 void ps3gl_DrawElements(GLenum mode, GLsizei count, GLenum type,
                         const void *indices);
 void ps3gl_DrawArrays(GLenum mode, GLint first, GLsizei count);
+void ps3gl_DrawFans(const float *xyzst, uint32_t stride_bytes,
+                    const uint32_t *fan_first, const uint32_t *fan_count,
+                    uint32_t num_fans, uint32_t total_verts);
+/* Submits the merged fan batch; a no-op when empty. */
+void ps3gl_flush_pending(void);
+/* Returns the number of fan draws merged since the last call, then resets it. */
+uint32_t ps3gl_TakeMergedDraws(void);
 void ps3gl_ArrayElement(GLint i);
 
 /* No-ops */
@@ -437,6 +467,11 @@ void ps3gl_UseProgram(GLuint program);
 GLint ps3gl_GetUniformLocation(GLuint program, const GLchar *name);
 void ps3gl_Uniform1f(GLint location, GLfloat v0);
 void ps3gl_Uniform4f(GLint location, GLfloat v0, GLfloat v1, GLfloat v2, GLfloat v3);
+
+/* Model meshes: pos0/pos1 frames stay in VRAM; the RSX interpolates between them. */
+uint32_t ps3gl_ModelUpload(const void *data, uint32_t bytes);
+int ps3gl_DrawModelMesh(uint32_t pos0, uint32_t pos1, uint32_t uv, uint32_t idx,
+                        uint32_t count, float weight);
 
 /* Colour target reads (texture copies, glReadPixels) go through RSX transfers, never CPU VRAM reads. */
 void ps3gl_SetColorTarget(uint32_t offset, uint32_t pitch, uint32_t width, uint32_t height);

@@ -17,6 +17,7 @@ static gcmContextData *s_gcm_ctx_backup = (gcmContextData *)0xDEAD;
 
 void ps3gl_restore_if_needed(void)
 {
+    ps3gl_flush_pending();
     if ((uintptr_t)ps3gl_ptr <= 0x1000) {
 #ifdef PS3_DEBUG
         char dbg[128];
@@ -45,6 +46,7 @@ gcmContextData *ps3gl_get_ctx(void)
 
 void ps3gl_init(gcmContextData *ctx, uint32_t w, uint32_t h)
 {
+    ps3gl_flush_pending();
 #ifdef PS3_DEBUG
     char dbg[256];
 #endif
@@ -156,6 +158,7 @@ void ps3gl_init(gcmContextData *ctx, uint32_t w, uint32_t h)
 
 void ps3gl_shutdown(void)
 {
+    ps3gl_flush_pending();
     ps3gl_shaders_shutdown();
     ps3gl_textures_shutdown();
     ps3gl_vring_shutdown();
@@ -170,6 +173,7 @@ void ps3gl_shutdown(void)
 
 void ps3gl_begin_frame(void)
 {
+    ps3gl_flush_pending();
     ps3gl_restore_if_needed();
     if ((uintptr_t)ps3gl_ptr <= 0x1000) return;
 
@@ -218,6 +222,7 @@ void ps3gl_begin_frame(void)
 
 void ps3gl_end_frame(void)
 {
+    ps3gl_flush_pending();
     /* Backend label write, after this frame's draws: RSX only writes fence_val to fence_label
      * once it has drained every preceding vertex fetch -- begin_frame seeing this value is what makes the segment safe to reuse. */
     gcmContextData *ctx = ps3gl_get_ctx();

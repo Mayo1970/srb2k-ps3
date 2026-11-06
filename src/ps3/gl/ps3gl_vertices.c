@@ -1,6 +1,7 @@
 /* ps3gl_vertices.c -- GL-to-RSX: vertex accumulation and ring buffer. */
 
 #include "ps3gl.h"
+#include "../ps3_perf.h"
 #include <stdio.h>
 
 /* Forward declaration from ps3gl_matrices.c */
@@ -84,6 +85,7 @@ ps3gl_vertex_t *ps3gl_vring_alloc(int count, uint32_t *out_offset)
 
 uint32_t ps3gl_gl_to_gcm_prim(GLenum mode)
 {
+    ps3gl_flush_pending();
     switch (mode) {
     case GL_POINTS:         return GCM_TYPE_POINTS;
     case GL_LINES:          return GCM_TYPE_LINES;
@@ -155,18 +157,21 @@ static void flush_immediate(void)
 
 void ps3gl_Begin(GLenum mode)
 {
+    ps3gl_flush_pending();
     ps3gl.imm.count = 0;
     ps3gl.imm.prim  = mode;
 }
 
 void ps3gl_End(void)
 {
+    ps3gl_flush_pending();
     flush_immediate();
     ps3gl.imm.count = 0;
 }
 
 void ps3gl_Vertex2f(GLfloat x, GLfloat y)
 {
+    ps3gl_flush_pending();
     if (ps3gl.imm.count >= PS3GL_MAX_VERTS) return;
     ps3gl_vertex_t *v = &ps3gl.imm.buf[ps3gl.imm.count++];
     v->x  = x;  v->y  = y;  v->z = 0.0f; v->w = 1.0f;
@@ -177,6 +182,7 @@ void ps3gl_Vertex2f(GLfloat x, GLfloat y)
 
 void ps3gl_Vertex3f(GLfloat x, GLfloat y, GLfloat z)
 {
+    ps3gl_flush_pending();
     if (ps3gl.imm.count >= PS3GL_MAX_VERTS) return;
     ps3gl_vertex_t *v = &ps3gl.imm.buf[ps3gl.imm.count++];
     v->x  = x;  v->y  = y;  v->z = z; v->w = 1.0f;
@@ -187,23 +193,27 @@ void ps3gl_Vertex3f(GLfloat x, GLfloat y, GLfloat z)
 
 void ps3gl_Vertex3fv(const GLfloat *vv)
 {
+    ps3gl_flush_pending();
     ps3gl_Vertex3f(vv[0], vv[1], vv[2]);
 }
 
 void ps3gl_TexCoord2f(GLfloat s, GLfloat t)
 {
+    ps3gl_flush_pending();
     ps3gl.imm.u0 = s;
     ps3gl.imm.v0 = t;
 }
 
 void ps3gl_TexCoord2fv(const GLfloat *v)
 {
+    ps3gl_flush_pending();
     ps3gl.imm.u0 = v[0];
     ps3gl.imm.v0 = v[1];
 }
 
 void ps3gl_MultiTexCoord2fARB(GLenum target, GLfloat s, GLfloat t)
 {
+    ps3gl_flush_pending();
     int tmu = (int)(target - GL_TEXTURE0_ARB);
     if (tmu == 0) {
         ps3gl.imm.u0 = s;
@@ -216,13 +226,18 @@ void ps3gl_MultiTexCoord2fARB(GLenum target, GLfloat s, GLfloat t)
 
 void ps3gl_MultiTexCoord2fv(GLenum target, const GLfloat *v)
 {
+    ps3gl_flush_pending();
     ps3gl_MultiTexCoord2fARB(target, v[0], v[1]);
 }
 
 /* Frame draw count tracking */
 static int ps3gl_frame_draw_count = 0;
 
-void ps3gl_Finish(void) { ps3gl_frame_draw_count = 0; }
-void ps3gl_inc_draw_count(void) { ps3gl_frame_draw_count++; }
-void ps3gl_Flush(void) {}
-void ps3gl_DrawBuffer(GLenum mode) { (void)mode; }
+void ps3gl_Finish(void) { ps3gl_flush_pending(); ps3gl_frame_draw_count = 0; }
+void ps3gl_inc_draw_count(void)
+{
+    ps3gl_frame_draw_count++;
+    PS3_Perf_Count(PS3_PERF_CNT_DRAWS, 1);
+}
+void ps3gl_Flush(void) { ps3gl_flush_pending(); }
+void ps3gl_DrawBuffer(GLenum mode) { ps3gl_flush_pending(); (void)mode; }

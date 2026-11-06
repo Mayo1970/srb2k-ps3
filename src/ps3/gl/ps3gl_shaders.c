@@ -13,8 +13,6 @@
 extern const float *ps3gl_get_mvp(void);
 extern uint32_t ps3gl_get_mvp_generation(void);
 
-#define PS3GL_NO_PROGRAM 0xFFFFFFFFu
-
 #if PS3GL_SHADERS_AVAILABLE
 
 /* Shader loading helpers */
@@ -129,8 +127,26 @@ static void load_kart_shaders(void)
         ps3gl.kart_uniform_const[i] = rsxVertexProgramGetConst(ps3gl.kart[0].vp, uniform_names[i]);
 }
 
+/* Constants are looked up on this binary: its constant table differs from kart_vp's. */
+static void load_kart_model_shader(void)
+{
+    static const char *const uniform_names[PS3GL_UNIFORM_SLOTS] = {
+        "poly_color", "tint_color", "fade_color", "light_params"
+    };
+    ps3gl_shader_t *s = &ps3gl.kart_model;
+
+    memset(s, 0, sizeof(*s));
+    load_vp(s, kart_vp_model_data, kart_vp_model_data_size);
+    s->mvp_const = rsxVertexProgramGetConst(s->vp, "mvp");
+    for (int i = 0; i < PS3GL_UNIFORM_SLOTS; i++)
+        ps3gl.kart_model_uniform_const[i] = rsxVertexProgramGetConst(s->vp, uniform_names[i]);
+    ps3gl.kart_model_params_const = rsxVertexProgramGetConst(s->vp, "model_params");
+    ps3gl.kart_model_color_const  = rsxVertexProgramGetConst(s->vp, "model_color");
+}
+
 void ps3gl_shaders_init(void)
 {
+    ps3gl_flush_pending();
     printf("[ps3gl] Loading compiled shaders...\n");
 
     /* All shader slots share the same vertex program */
@@ -150,6 +166,7 @@ void ps3gl_shaders_init(void)
     load_fp(&ps3gl.shaders[PS3GL_TENV_MODULATE2], shader_fp_modulate2_data, shader_fp_modulate2_data_size);
 
     load_kart_shaders();
+    load_kart_model_shader();
 
     ps3gl.active_shader = -1;
     ps3gl.active_vp = NULL;
@@ -162,6 +179,7 @@ void ps3gl_shaders_init(void)
 
 void ps3gl_shaders_shutdown(void)
 {
+    ps3gl_flush_pending();
     for (int i = 0; i < PS3GL_TENV_COUNT; i++) {
         if (ps3gl.shaders[i].fp_ucode) {
             rsxFree(ps3gl.shaders[i].fp_ucode);
@@ -261,6 +279,14 @@ void ps3gl_apply_shader(void)
     }
 }
 
+/* Same FP key as ps3gl_apply_shader, so bind_fp's cache stays valid. */
+void ps3gl_bind_program_fp(void)
+{
+    if (!ps3gl.current_program) return;
+    const ps3gl_program_t *p = &ps3gl.programs[ps3gl.current_program - 1];
+    bind_fp(ps3gl_get_ctx(), &ps3gl.kart[p->fp_index], PS3GL_TENV_COUNT + p->fp_index);
+}
+
 /* Programs: r_opengl.c shader index -> Kart fragment program.
  * 0 default, 1 floor, 2 wall, 3 sprite, 4 model, 5 water, 6 fog, 7 sky. */
 
@@ -274,6 +300,7 @@ static const int builtin_fp[] = {
 
 GLuint ps3gl_CreateBuiltinProgram(GLint shader_index)
 {
+    ps3gl_flush_pending();
     if (shader_index < 0 || shader_index >= (GLint)(sizeof(builtin_fp) / sizeof(builtin_fp[0])))
         return 0;
     for (int i = 0; i < PS3GL_MAX_PROGRAMS; i++) {
@@ -294,6 +321,7 @@ void ps3gl_UseProgram(GLuint program)
     if (program > PS3GL_MAX_PROGRAMS || (program && !ps3gl.programs[program - 1].used))
         program = 0;
     if (program == ps3gl.current_program) return;
+    ps3gl_flush_pending();
     /* Programs sample differently from texenv (see ps3gl_apply_textures). */
     if (!program != !ps3gl.current_program) {
         for (int i = 0; i < PS3GL_MAX_TMUS; i++)
@@ -328,6 +356,8 @@ static void set_uniform(GLint location, const GLfloat *v, int n)
     p = &ps3gl.programs[ps3gl.current_program - 1];
     for (int i = 0; i < n && comp + i < 4; i++) {
         if (p->uniforms[slot][comp + i] != v[i]) {
+            /* Pending draws keep the old constant: flush before storing the new one. */
+            ps3gl_flush_pending();
             p->uniforms[slot][comp + i] = v[i];
             p->uniforms_dirty = 1;
         }
@@ -351,10 +381,12 @@ void ps3gl_Uniform4f(GLint location, GLfloat v0, GLfloat v1, GLfloat v2, GLfloat
 
 void ps3gl_shaders_init(void)
 {
+    ps3gl_flush_pending();
     ps3gl.active_shader = -1;
 }
 
-void ps3gl_shaders_shutdown(void) {}
+void ps3gl_shaders_shutdown(void) { ps3gl_flush_pending(); }
+void ps3gl_bind_program_fp(void) {}
 
 int ps3gl_shader_key(void) { return PS3GL_TENV_DISABLED; }
 
@@ -363,7 +395,7 @@ void ps3gl_apply_shader(void)
     /* No shaders to apply -- draws will produce no visible output */
 }
 
-GLuint ps3gl_CreateBuiltinProgram(GLint shader_index) { (void)shader_index; return 0; }
+GLuint ps3gl_CreateBuiltinProgram(GLint shader_index) { ps3gl_flush_pending(); (void)shader_index; return 0; }
 void ps3gl_UseProgram(GLuint program) { (void)program; }
 GLint ps3gl_GetUniformLocation(GLuint program, const GLchar *name) { (void)program; (void)name; return -1; }
 void ps3gl_Uniform1f(GLint location, GLfloat v0) { (void)location; (void)v0; }

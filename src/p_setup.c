@@ -2941,7 +2941,15 @@ boolean P_SetupLevel(boolean skipprecip)
 
 	// Make sure all sounds are stopped before Z_FreeTags.
 	S_StopSounds();
+#ifdef _PS3
+	// Decoded sounds survive level loads unless memory is tight; re-decoding them mid-race stalls the main thread.
+	if (ps3_mem_get_budget_bytes() == 0
+		|| ps3_mem_get_zone_bytes() + ps3_mem_get_lua_bytes() + ps3_mem_get_external_bytes()
+			> ps3_mem_get_budget_bytes() * 3 / 5)
+		S_ClearSfx();
+#else
 	S_ClearSfx();
+#endif
 
 	// As oddly named as this is, this handles music only.
 	// We should be fine starting it here.

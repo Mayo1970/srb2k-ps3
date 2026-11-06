@@ -1634,6 +1634,15 @@ static boolean S_LoadMusic(const char *mname)
 	}
 
 	// load & register it
+#ifdef _PS3
+	if (I_LoadSongLump(mlumpnum))
+	{
+		strncpy(music_name, mname, 7);
+		music_name[6] = 0;
+		music_data = NULL;
+		return true;
+	}
+#endif
 	mdata = W_CacheLumpNum(mlumpnum, PU_MUSIC);
 
 #ifdef MUSSERV

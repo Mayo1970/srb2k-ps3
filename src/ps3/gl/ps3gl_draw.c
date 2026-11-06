@@ -1,6 +1,7 @@
 /* GL-to-RSX layer: vertex arrays, buffer objects, glDrawArrays / glDrawElements */
 
 #include "ps3gl.h"
+#include "../ps3_perf.h"
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -66,6 +67,7 @@ void ps3gl_DisableClientState(GLenum cap)
 
 void ps3gl_LockArraysEXT(GLint first, GLsizei count)
 {
+    ps3gl_flush_pending();
     ps3gl.va_locked     = 1;
     ps3gl.va_lock_first = first;
     ps3gl.va_lock_count = count;
@@ -73,10 +75,11 @@ void ps3gl_LockArraysEXT(GLint first, GLsizei count)
 
 void ps3gl_UnlockArraysEXT(void)
 {
+    ps3gl_flush_pending();
     ps3gl.va_locked = 0;
 }
 
-void ps3gl_ArrayElement(GLint i) { (void)i; }
+void ps3gl_ArrayElement(GLint i) { ps3gl_flush_pending(); (void)i; }
 
 /* Buffer objects: main-memory storage, read like client arrays at draw time. */
 
@@ -107,6 +110,7 @@ void ps3gl_GenBuffers(GLsizei n, GLuint *buffers)
 
 void ps3gl_DeleteBuffers(GLsizei n, const GLuint *buffers)
 {
+    ps3gl_flush_pending();
     if (!buffers) return;
     for (GLsizei i = 0; i < n; i++) {
         GLuint id = buffers[i];
@@ -120,6 +124,7 @@ void ps3gl_DeleteBuffers(GLsizei n, const GLuint *buffers)
 
 void ps3gl_BindBuffer(GLenum target, GLuint buffer)
 {
+    ps3gl_flush_pending();
     if (buffer > PS3GL_MAX_BUFFERS) buffer = 0;
     if (target == GL_ARRAY_BUFFER)
         ps3gl.bound_array_buffer = buffer;
@@ -129,6 +134,7 @@ void ps3gl_BindBuffer(GLenum target, GLuint buffer)
 
 void ps3gl_BufferData(GLenum target, GLsizeiptr size, const void *data, GLenum usage)
 {
+    ps3gl_flush_pending();
     GLuint id = 0;
     ps3gl_buffer_t *b;
     (void)usage;
@@ -226,6 +232,51 @@ static void tmu_t_map(int tmu, float *bias, float *scale)
     *scale = flip ? -1.0f : 1.0f;
 }
 
+/* Attribute layout of ps3gl_vertex_t, shared by every draw that reads the vertex ring. */
+static void bind_vertex_attribs(gcmContextData *ctx, uint32_t vb_offset)
+{
+    rsxBindVertexArrayAttrib(ctx, GCM_VERTEX_ATTRIB_POS, 0,
+                             vb_offset + PS3GL_VATTR_POS_OFF,
+                             PS3GL_VERTEX_SIZE, 4,
+                             GCM_VERTEX_DATA_TYPE_F32,
+                             GCM_LOCATION_RSX);
+    rsxBindVertexArrayAttrib(ctx, GCM_VERTEX_ATTRIB_TEX0, 0,
+                             vb_offset + PS3GL_VATTR_TC0_OFF,
+                             PS3GL_VERTEX_SIZE, 2,
+                             GCM_VERTEX_DATA_TYPE_F32,
+                             GCM_LOCATION_RSX);
+    rsxBindVertexArrayAttrib(ctx, GCM_VERTEX_ATTRIB_TEX1, 0,
+                             vb_offset + PS3GL_VATTR_TC1_OFF,
+                             PS3GL_VERTEX_SIZE, 2,
+                             GCM_VERTEX_DATA_TYPE_F32,
+                             GCM_LOCATION_RSX);
+    rsxBindVertexArrayAttrib(ctx, GCM_VERTEX_ATTRIB_COLOR0, 0,
+                             vb_offset + PS3GL_VATTR_COLOR_OFF,
+                             PS3GL_VERTEX_SIZE, 4,
+                             GCM_VERTEX_DATA_TYPE_U8,
+                             GCM_LOCATION_RSX);
+}
+
+/* Kart programs read no tc1, so that attribute is disabled rather than fetched. */
+static void bind_vertex_attribs24(gcmContextData *ctx, uint32_t vb_offset)
+{
+    rsxBindVertexArrayAttrib(ctx, GCM_VERTEX_ATTRIB_POS, 0,
+                             vb_offset, PS3GL_VERTEX24_SIZE, 3,
+                             GCM_VERTEX_DATA_TYPE_F32,
+                             GCM_LOCATION_RSX);
+    rsxBindVertexArrayAttrib(ctx, GCM_VERTEX_ATTRIB_TEX0, 0,
+                             vb_offset + 12, PS3GL_VERTEX24_SIZE, 2,
+                             GCM_VERTEX_DATA_TYPE_F32,
+                             GCM_LOCATION_RSX);
+    rsxBindVertexArrayAttrib(ctx, GCM_VERTEX_ATTRIB_TEX1, 0, 0, 0, 0,
+                             GCM_VERTEX_DATA_TYPE_F32,
+                             GCM_LOCATION_RSX);
+    rsxBindVertexArrayAttrib(ctx, GCM_VERTEX_ATTRIB_COLOR0, 0,
+                             vb_offset + 20, PS3GL_VERTEX24_SIZE, 4,
+                             GCM_VERTEX_DATA_TYPE_U8,
+                             GCM_LOCATION_RSX);
+}
+
 /* Copies vertices [first, first + count) into the vertex ring in one sequential pass and binds them. */
 static int upload_vertices(gcmContextData *ctx, int first, int count)
 {
@@ -283,26 +334,7 @@ static int upload_vertices(gcmContextData *ctx, int first, int count)
         }
     }
 
-    rsxBindVertexArrayAttrib(ctx, GCM_VERTEX_ATTRIB_POS, 0,
-                             vb_offset + PS3GL_VATTR_POS_OFF,
-                             PS3GL_VERTEX_SIZE, 4,
-                             GCM_VERTEX_DATA_TYPE_F32,
-                             GCM_LOCATION_RSX);
-    rsxBindVertexArrayAttrib(ctx, GCM_VERTEX_ATTRIB_TEX0, 0,
-                             vb_offset + PS3GL_VATTR_TC0_OFF,
-                             PS3GL_VERTEX_SIZE, 2,
-                             GCM_VERTEX_DATA_TYPE_F32,
-                             GCM_LOCATION_RSX);
-    rsxBindVertexArrayAttrib(ctx, GCM_VERTEX_ATTRIB_TEX1, 0,
-                             vb_offset + PS3GL_VATTR_TC1_OFF,
-                             PS3GL_VERTEX_SIZE, 2,
-                             GCM_VERTEX_DATA_TYPE_F32,
-                             GCM_LOCATION_RSX);
-    rsxBindVertexArrayAttrib(ctx, GCM_VERTEX_ATTRIB_COLOR0, 0,
-                             vb_offset + PS3GL_VATTR_COLOR_OFF,
-                             PS3GL_VERTEX_SIZE, 4,
-                             GCM_VERTEX_DATA_TYPE_U8,
-                             GCM_LOCATION_RSX);
+    bind_vertex_attribs(ctx, vb_offset);
     return 1;
 }
 
@@ -318,14 +350,79 @@ static gcmContextData *begin_draw(void)
     return ctx;
 }
 
+/* Consecutive triangle fans with identical state merge into one indexed draw. Vertices are
+ * copied at record time, so each fan keeps the colour and source data it was issued with. */
+#define PEND_MAX_VERTS 8192
+#define PEND_MAX_FANS  2048
+
+static ps3gl_vertex_t pend_verts[PEND_MAX_VERTS];
+static uint16_t pend_fan[PEND_MAX_FANS];
+static uint32_t pend_nverts, pend_nfans;
+static uint32_t merged_draws;
+
+/* Same sources as the upload_vertices fast path: float xyz, float st, no tc1, no colour array. */
+static int fan_sources(ps3gl_src_t *pos, ps3gl_src_t *tc0)
+{
+    ps3gl_src_t extra;
+    if (!resolve_src(&ps3gl.va_vertex, pos)) return 0;
+    if (!resolve_src(&ps3gl.va_texcoord[0], tc0)) return 0;
+    if (resolve_src(&ps3gl.va_texcoord[1], &extra)) return 0;
+    if (resolve_src(&ps3gl.va_color, &extra)) return 0;
+    return pos->type == GL_FLOAT && pos->size == 3 && tc0->type == GL_FLOAT;
+}
+
+static void record_fan(const ps3gl_src_t *pos, const ps3gl_src_t *tc0, GLint first, GLsizei count)
+{
+    const uint8_t *pp = pos->p + (size_t)first * pos->stride;
+    const uint8_t *tp = tc0->p + (size_t)first * tc0->stride;
+    const uint32_t imm_c = ps3gl.imm.color;
+    ps3gl_vertex_t *o = &pend_verts[pend_nverts];
+    float tb0, ts0;
+
+    tmu_t_map(0, &tb0, &ts0);
+    for (GLsizei i = 0; i < count; i++, o++) {
+        const float *v = (const float *)pp;
+        const float *t = (const float *)tp;
+        o->x = v[0]; o->y = v[1]; o->z = v[2]; o->w = 1.0f;
+        o->u0 = t[0]; o->v0 = tb0 + ts0 * t[1];
+        o->u1 = 0.0f; o->v1 = 0.0f;
+        o->color = imm_c;
+        pp += pos->stride;
+        tp += tc0->stride;
+    }
+    pend_fan[pend_nfans++] = (uint16_t)count;
+    pend_nverts += (uint32_t)count;
+}
+
 void ps3gl_DrawArrays(GLenum mode, GLint first, GLsizei count)
 {
     gcmContextData *ctx;
+    ps3gl_src_t pos, tc0;
 
-    if (count <= 0 || first < 0) return;
+    if (mode == GL_TRIANGLE_FAN && count >= 3 && count <= PEND_MAX_VERTS && first >= 0
+        && fan_sources(&pos, &tc0)) {
+        /* Flushed before the timer starts so the flush is not counted inside GLSUBMIT twice. */
+        if (pend_nverts + (uint32_t)count > PEND_MAX_VERTS || pend_nfans == PEND_MAX_FANS)
+            ps3gl_flush_pending();
+        PS3_Perf_Begin(PS3_PERF_GLSUBMIT);
+        record_fan(&pos, &tc0, first, count);
+        PS3_Perf_End(PS3_PERF_GLSUBMIT);
+        return;
+    }
+
+    ps3gl_flush_pending();
+    PS3_Perf_Begin(PS3_PERF_GLSUBMIT);
+    if (count <= 0 || first < 0) {
+        PS3_Perf_End(PS3_PERF_GLSUBMIT);
+        return;
+    }
     ctx = begin_draw();
-    if (!ctx || !upload_vertices(ctx, first, count)) return;
+    if (!ctx || !upload_vertices(ctx, first, count)) {
+        PS3_Perf_End(PS3_PERF_GLSUBMIT);
+        return;
+    }
     rsxDrawVertexArray(ctx, ps3gl_gl_to_gcm_prim(mode), 0, count);
+    PS3_Perf_End(PS3_PERF_GLSUBMIT);
 }
 
 static inline uint32_t index_at(const uint8_t *idx, GLenum type, GLsizei i)
@@ -342,14 +439,21 @@ static inline uint32_t index_at(const uint8_t *idx, GLenum type, GLsizei i)
 void ps3gl_DrawElements(GLenum mode, GLsizei count, GLenum type,
                         const void *indices)
 {
+    ps3gl_flush_pending();
+    PS3_Perf_Begin(PS3_PERF_GLSUBMIT);
     const uint8_t *idx = ps3gl_buffer_resolve(ps3gl.bound_element_buffer, indices);
     gcmContextData *ctx;
     uint32_t lo = UINT32_MAX, hi = 0, num, ioff;
     int use16;
 
-    if (count <= 0 || !idx) return;
-    if (type != GL_UNSIGNED_BYTE && type != GL_UNSIGNED_SHORT && type != GL_UNSIGNED_INT)
+    if (count <= 0 || !idx) {
+        PS3_Perf_End(PS3_PERF_GLSUBMIT);
         return;
+    }
+    if (type != GL_UNSIGNED_BYTE && type != GL_UNSIGNED_SHORT && type != GL_UNSIGNED_INT) {
+        PS3_Perf_End(PS3_PERF_GLSUBMIT);
+        return;
+    }
 
     for (GLsizei i = 0; i < count; i++) {
         uint32_t v = index_at(idx, type, i);
@@ -357,17 +461,26 @@ void ps3gl_DrawElements(GLenum mode, GLsizei count, GLenum type,
         if (v > hi) hi = v;
     }
     num = hi - lo + 1;
-    if (num > (uint32_t)INT32_MAX) return;
+    if (num > (uint32_t)INT32_MAX) {
+        PS3_Perf_End(PS3_PERF_GLSUBMIT);
+        return;
+    }
 
     ctx = begin_draw();
-    if (!ctx || !upload_vertices(ctx, (int)lo, (int)num)) return;
+    if (!ctx || !upload_vertices(ctx, (int)lo, (int)num)) {
+        PS3_Perf_End(PS3_PERF_GLSUBMIT);
+        return;
+    }
 
     use16 = num <= 65536;
     if (use16) {
         /* Two indices per 32-bit store: sequential full-word writes into write-combined VRAM. */
         uint32_t words = ((uint32_t)count + 1) / 2;
         uint32_t *out = (uint32_t *)ps3gl_vring_alloc_bytes(words * 4, 128, &ioff);
-        if (!out) return;
+        if (!out) {
+            PS3_Perf_End(PS3_PERF_GLSUBMIT);
+            return;
+        }
         for (uint32_t w = 0; w < words; w++) {
             uint32_t a = index_at(idx, type, (GLsizei)(w * 2)) - lo;
             uint32_t b = (w * 2 + 1 < (uint32_t)count) ? index_at(idx, type, (GLsizei)(w * 2 + 1)) - lo : 0;
@@ -375,7 +488,10 @@ void ps3gl_DrawElements(GLenum mode, GLsizei count, GLenum type,
         }
     } else {
         uint32_t *out = (uint32_t *)ps3gl_vring_alloc_bytes((uint32_t)count * 4, 128, &ioff);
-        if (!out) return;
+        if (!out) {
+            PS3_Perf_End(PS3_PERF_GLSUBMIT);
+            return;
+        }
         for (GLsizei i = 0; i < count; i++)
             out[i] = index_at(idx, type, i) - lo;
     }
@@ -383,4 +499,183 @@ void ps3gl_DrawElements(GLenum mode, GLsizei count, GLenum type,
     rsxDrawIndexArray(ctx, ps3gl_gl_to_gcm_prim(mode), ioff, (uint32_t)count,
                       use16 ? GCM_INDEX_TYPE_16B : GCM_INDEX_TYPE_32B,
                       GCM_LOCATION_RSX);
+    PS3_Perf_End(PS3_PERF_GLSUBMIT);
+}
+
+/* Triangle fans as GL_TRIANGLES: each source vertex is written once into the ring. Callers keep
+ * total_verts <= 65535 so the 16-bit indices stay valid. */
+typedef struct {
+    uint32_t *out;
+    uint32_t  n;
+    uint32_t  hold;
+} idx_writer_t;
+
+/* Two indices per word, high half first; the odd tail's low half stays 0. */
+static inline void idx_put(idx_writer_t *w, uint32_t v)
+{
+    if (w->n & 1) w->out[w->n >> 1] = w->hold | v;
+    else          w->hold = v << 16;
+    w->n++;
+}
+
+void ps3gl_DrawFans(const float *xyzst, uint32_t stride_bytes,
+                    const uint32_t *fan_first, const uint32_t *fan_count,
+                    uint32_t num_fans, uint32_t total_verts)
+{
+    ps3gl_flush_pending();
+    const uint8_t *src = (const uint8_t *)xyzst;
+    const uint32_t imm_c = ps3gl.imm.color;
+    gcmContextData *ctx;
+    ps3gl_vertex_t *dst = NULL;
+    ps3gl_vertex24_t *dst24 = NULL;
+    idx_writer_t w;
+    uint32_t vb_offset, ioff, index_count = 0, base = 0, words;
+    float tb0, ts0;
+    int kart;
+
+    PS3_Perf_Begin(PS3_PERF_GLSUBMIT);
+    if (num_fans == 0 || total_verts < 3 || total_verts > 65535) {
+        PS3_Perf_End(PS3_PERF_GLSUBMIT);
+        return;
+    }
+    for (uint32_t f = 0; f < num_fans; f++)
+        if (fan_count[f] >= 3) index_count += 3 * (fan_count[f] - 2);
+    if (index_count == 0) {
+        PS3_Perf_End(PS3_PERF_GLSUBMIT);
+        return;
+    }
+
+    ctx = begin_draw();
+    if (!ctx) {
+        PS3_Perf_End(PS3_PERF_GLSUBMIT);
+        return;
+    }
+    kart = ps3gl.current_program != 0;
+    if (kart) {
+        dst24 = (ps3gl_vertex24_t *)ps3gl_vring_alloc_bytes(total_verts * PS3GL_VERTEX24_SIZE, 16, &vb_offset);
+        if (!dst24) {
+            PS3_Perf_End(PS3_PERF_GLSUBMIT);
+            return;
+        }
+    } else {
+        dst = ps3gl_vring_alloc((int)total_verts, &vb_offset);
+        if (!dst) {
+            PS3_Perf_End(PS3_PERF_GLSUBMIT);
+            return;
+        }
+    }
+    words = (index_count + 1) / 2;
+    w.out = (uint32_t *)ps3gl_vring_alloc_bytes(words * 4, 128, &ioff);
+    if (!w.out) {
+        PS3_Perf_End(PS3_PERF_GLSUBMIT);
+        return;
+    }
+
+    tmu_t_map(0, &tb0, &ts0);
+    if (kart) {
+        for (uint32_t f = 0; f < num_fans; f++) {
+            const uint8_t *sp = src + (size_t)fan_first[f] * stride_bytes;
+            for (uint32_t k = 0; k < fan_count[f]; k++) {
+                const float *v = (const float *)sp;
+                ps3gl_vertex24_t *o = dst24++;
+                o->x = v[0]; o->y = v[1]; o->z = v[2];
+                o->u0 = v[3]; o->v0 = tb0 + ts0 * v[4];
+                o->color = imm_c;
+                sp += stride_bytes;
+            }
+        }
+    } else {
+        for (uint32_t f = 0; f < num_fans; f++) {
+            const uint8_t *sp = src + (size_t)fan_first[f] * stride_bytes;
+            for (uint32_t k = 0; k < fan_count[f]; k++) {
+                const float *v = (const float *)sp;
+                ps3gl_vertex_t *o = dst++;
+                o->x = v[0]; o->y = v[1]; o->z = v[2]; o->w = 1.0f;
+                o->u0 = v[3]; o->v0 = tb0 + ts0 * v[4];
+                o->u1 = 0.0f; o->v1 = 0.0f;
+                o->color = imm_c;
+                sp += stride_bytes;
+            }
+        }
+    }
+
+    w.n = 0;
+    w.hold = 0;
+    for (uint32_t f = 0; f < num_fans; f++) {
+        uint32_t n = fan_count[f];
+        for (uint32_t i = 2; i < n; i++) {
+            idx_put(&w, base);
+            idx_put(&w, base + i - 1);
+            idx_put(&w, base + i);
+        }
+        base += n;
+    }
+    if (w.n & 1) w.out[w.n >> 1] = w.hold;
+
+    if (kart) bind_vertex_attribs24(ctx, vb_offset);
+    else      bind_vertex_attribs(ctx, vb_offset);
+    rsxDrawIndexArray(ctx, GCM_TYPE_TRIANGLES, ioff, index_count,
+                      GCM_INDEX_TYPE_16B, GCM_LOCATION_RSX);
+    PS3_Perf_End(PS3_PERF_GLSUBMIT);
+}
+
+/* Each pending fan is a run of GL_TRIANGLE_FAN vertices; the flush emits them as one GL_TRIANGLES draw. */
+void ps3gl_flush_pending(void)
+{
+    gcmContextData *ctx;
+    ps3gl_vertex_t *dst;
+    idx_writer_t w;
+    uint32_t nverts = pend_nverts, nfans = pend_nfans;
+    uint32_t vb_offset, ioff, index_count = 0, base = 0, words;
+
+    if (nfans == 0) return;
+    /* Cleared first: begin_draw re-enters through ps3gl_get_ctx -> ps3gl_restore_if_needed. */
+    pend_nverts = 0;
+    pend_nfans = 0;
+
+    PS3_Perf_Begin(PS3_PERF_GLSUBMIT);
+    for (uint32_t f = 0; f < nfans; f++) {
+        uint32_t n = pend_fan[f];
+        index_count += 3u * (n - 2u);
+    }
+
+    ctx = begin_draw();
+    dst = ctx ? ps3gl_vring_alloc((int)nverts, &vb_offset) : NULL;
+    if (!dst) {
+        PS3_Perf_End(PS3_PERF_GLSUBMIT);
+        return;
+    }
+    memcpy(dst, pend_verts, nverts * PS3GL_VERTEX_SIZE);
+
+    words = (index_count + 1) / 2;
+    w.out = (uint32_t *)ps3gl_vring_alloc_bytes(words * 4, 128, &ioff);
+    if (!w.out) {
+        PS3_Perf_End(PS3_PERF_GLSUBMIT);
+        return;
+    }
+    w.n = 0;
+    w.hold = 0;
+    for (uint32_t f = 0; f < nfans; f++) {
+        uint32_t n = pend_fan[f];
+        for (uint32_t i = 2; i < n; i++) {
+            idx_put(&w, base);
+            idx_put(&w, base + i - 1);
+            idx_put(&w, base + i);
+        }
+        base += n;
+    }
+    if (w.n & 1) w.out[w.n >> 1] = w.hold;
+
+    bind_vertex_attribs(ctx, vb_offset);
+    rsxDrawIndexArray(ctx, GCM_TYPE_TRIANGLES, ioff, index_count,
+                      GCM_INDEX_TYPE_16B, GCM_LOCATION_RSX);
+    merged_draws += nfans - 1;
+    PS3_Perf_End(PS3_PERF_GLSUBMIT);
+}
+
+uint32_t ps3gl_TakeMergedDraws(void)
+{
+    uint32_t n = merged_draws;
+    merged_draws = 0;
+    return n;
 }

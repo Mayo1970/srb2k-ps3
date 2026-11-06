@@ -15,6 +15,7 @@
 #include "ps3_platform.h"
 #include "ps3_rsx.h"
 #include "ps3_udplog.h"
+#include "ps3_filewriter.h"
 
 SYS_PROCESS_PARAM(1001, 0x100000);
 
@@ -120,6 +121,7 @@ int main(int argc, char **argv)
 	PS3_OSK_Init();
 	PS3_RSX_Init();
 	ps3_mem_init();
+	PS3_FileWriter_Init();
 
 #if defined(LOGMESSAGES) && defined(PS3_DEBUG)
 	{

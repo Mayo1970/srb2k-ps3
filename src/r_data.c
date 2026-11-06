@@ -25,6 +25,10 @@
 #include "v_video.h" // pLocalPalette
 #include "dehacked.h"
 
+#if defined(_PS3) && defined(HWRENDER)
+#include "hardware/hw_glob.h" // HWR_GetTexture/HWR_GetFlat/HWR_GetPatch in R_PrecacheLevel
+#endif
+
 #if defined (_WIN32) || defined (_WIN32_WCE)
 #include <malloc.h> // alloca(sizeof)
 #endif
@@ -1616,6 +1620,95 @@ void R_PrecacheLevel(void)
 	if (demo.playback)
 		return;
 
+#if defined(_PS3) && defined(HWRENDER)
+	// Software precache only fills software caches; upload GL data now so first draws don't stall mid-race.
+	if (rendermode == render_opengl)
+	{
+		size_t m, gltextures = 0, glflats = 0, glsprites = 0;
+		boolean dup;
+		GLPatch_t *gpatch;
+
+		texturepresent = calloc(numtextures, sizeof (*texturepresent));
+		if (texturepresent == NULL) I_Error("%s: Out of memory looking up textures", "R_PrecacheLevel");
+
+		for (j = 0; j < numsides; j++)
+		{
+			if (sides[j].toptexture >= 0 && sides[j].toptexture < numtextures)
+				texturepresent[sides[j].toptexture] = 1;
+			if (sides[j].midtexture >= 0 && sides[j].midtexture < numtextures)
+				texturepresent[sides[j].midtexture] = 1;
+			if (sides[j].bottomtexture >= 0 && sides[j].bottomtexture < numtextures)
+				texturepresent[sides[j].bottomtexture] = 1;
+		}
+		texturepresent[skytexture] = 1;
+
+		for (j = 0; j < (size_t)numtextures; j++)
+		{
+			if (!texturepresent[j])
+				continue;
+			// Draw code uses R_GetTextureNum(), i.e. the current frame of animated textures.
+			HWR_GetTexture(texturetranslation[j]);
+			gltextures++;
+		}
+		free(texturepresent);
+
+		for (i = 0; i < numsectors; i++)
+		{
+			// Sky flats are never drawn as planes (see hw_main.c), so they are not uploaded.
+			if (sectors[i].floorpic >= 0 && (size_t)sectors[i].floorpic < numlevelflats
+				&& sectors[i].floorpic != skyflatnum)
+			{
+				HWR_GetFlat(levelflats[sectors[i].floorpic].lumpnum, R_NoEncore(&sectors[i], false));
+				glflats++;
+			}
+			if (sectors[i].ceilingpic >= 0 && (size_t)sectors[i].ceilingpic < numlevelflats
+				&& sectors[i].ceilingpic != skyflatnum)
+			{
+				HWR_GetFlat(levelflats[sectors[i].ceilingpic].lumpnum, R_NoEncore(&sectors[i], true));
+				glflats++;
+			}
+		}
+
+		spritepresent = calloc(numsprites, sizeof (*spritepresent));
+		if (spritepresent == NULL) I_Error("%s: Out of memory looking up sprites", "R_PrecacheLevel");
+
+		for (th = thinkercap.next; th != &thinkercap; th = th->next)
+			if (th->function.acp1 == (actionf_p1)P_MobjThinker)
+				spritepresent[((mobj_t *)th)->sprite] = 1;
+
+		for (i = 0; i < numsprites; i++)
+		{
+			if (!spritepresent[i])
+				continue;
+
+			for (j = 0; j < sprites[i].numframes; j++)
+			{
+				sf = &sprites[i].spriteframes[j];
+				for (k = 0; k < 8; k++)
+				{
+					// Rotations often share one lump; upload it once per frame.
+					dup = false;
+					for (m = 0; m < k; m++)
+						if (sf->lumppat[m] == sf->lumppat[k])
+							dup = true;
+					if (dup)
+						continue;
+
+					gpatch = W_CachePatchNum(sf->lumppat[k], PU_CACHE);
+					HWR_GetPatch(gpatch);
+					glsprites++;
+				}
+			}
+		}
+		free(spritepresent);
+
+#ifdef PS3_DEBUG
+		CONS_Printf("R_PrecacheLevel: GL precached %s textures, %s flats, %s sprite patches\n",
+			sizeu1(gltextures), sizeu2(glflats), sizeu3(glsprites));
+#endif
+		return;
+	}
+#endif
 	// do not flush the memory, Z_Malloc twice with same user will cause error in Z_CheckHeap()
 	if (rendermode != render_soft)
 		return;

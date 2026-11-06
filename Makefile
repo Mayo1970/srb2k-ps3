@@ -16,13 +16,27 @@ MAKE_SELF_NPDRM := $(PS3DEV)/bin/make_self_npdrm
 PKG := $(PS3DEV)/bin/pkg
 
 DEBUG ?= 0
+PROFILE ?= 0
 ifeq ($(DEBUG),1)
   BUILD := build_dbg
   DEBUG_FLAGS := -DPS3_DEBUG -DZDEBUG -g
+else ifeq ($(PROFILE),1)
+  # Release code plus the frame probe and the UDP log, for hardware timings.
+  BUILD := build_prof
+  DEBUG_FLAGS := -DPS3_PROFILE
 else
   BUILD := build
   DEBUG_FLAGS :=
 endif
+
+SPU_CC := $(PS3DEV)/spu/bin/spu-gcc
+BIN2S := $(PS3DEV)/bin/bin2s
+PPU_AS := $(PREFIX)as
+SPU_CFLAGS := -O2 -Wall -ffunction-sections -fdata-sections -I$(PS3DEV)/spu/include
+SPU_LDFLAGS := -Wl,--gc-sections -L$(PS3DEV)/spu/lib
+SPU_LIBS := -lsputhread
+SPU_MIX_ELF := $(BUILD)/spu/spu_mix.elf
+SPU_MIX_OBJ := $(BUILD)/obj/spu_mix_elf.o
 
 TITLE := SRB2Kart
 TITLE_ID := KARTPS300
@@ -45,9 +59,12 @@ LDFLAGS := -Wl,--no-multi-toc -L$(PSL1GHT)/ppu/lib -L$(PORTLIBS)/lib
 LIBS := -lcurl -lmbedtls -lmbedx509 -lmbedcrypto -lpng14 -lz -lrsx \
   -lgcm_sys -lio -laudio -lsysutil -lrt -llv2 -lnet -lnetctl -lsysmodule -lm
 
-RENDERER_HOT := r_bsp r_data r_draw r_main r_plane r_segs r_sky r_splats \
-  r_things v_video m_fixed tables
-HOT_OBJECTS := $(addprefix $(BUILD)/obj/src/,$(addsuffix .o,$(RENDERER_HOT)))
+# Full TOC (no -mminimal-toc) only for code the OpenGL renderer runs every frame; the TOC is 64 KB.
+RENDERER_HOT := r_bsp r_main r_things v_video p_slopes m_fixed tables \
+  p_mobj p_map p_maputl p_user p_tick p_spec p_enemy p_inter p_sight k_kart
+HW_HOT := hw_main hw_bsp hw_cache hw_clip hw_draw hw_light hw_md2 r_opengl/r_opengl
+HOT_OBJECTS := $(addprefix $(BUILD)/obj/src/,$(addsuffix .o,$(RENDERER_HOT))) \
+  $(addprefix $(BUILD)/obj/src/hardware/,$(addsuffix .o,$(HW_HOT)))
 
 PS3_OGG_SOURCES := \
   src/ps3/thirdparty/libogg-1.3.6/src/bitwise.c \
@@ -99,7 +116,6 @@ $(BUILD)/obj/src/comptime.o: $(COMPTIME_HEADER)
 
 $(BUILD)/obj/src/ps3/%.o: CFLAGS := $(BASE_CFLAGS)
 $(BUILD)/obj/src/ps3/thirdparty/%.o: CFLAGS := $(BASE_CFLAGS) -mminimal-toc -Wno-unused-variable
-$(BUILD)/obj/src/ps3/ps3_audio.o: CFLAGS := $(filter-out -mno-altivec,$(BASE_CFLAGS)) -maltivec
 $(BUILD)/obj/src/ps3/i_sound.o: CFLAGS += -Wno-unused-variable
 $(HOT_OBJECTS): CFLAGS := $(BASE_CFLAGS)
 
@@ -112,8 +128,16 @@ $(COMPTIME_HEADER):
 	@revision=$$(git -c safe.directory='*' rev-parse --short=8 HEAD 2>/dev/null || echo unknown); \
 	  printf 'const char *compbranch = "ps3";\nconst char *comprevision = "%s";\n' "$$revision" > $@
 
-$(ELF): $(SETJMP_OBJ) $(OBJECTS)
-	$(CC) $(LDFLAGS) -o $@ $(SETJMP_OBJ) $(OBJECTS) $(LIBS)
+$(SPU_MIX_ELF): src/ps3/spu/spu_mix.c src/ps3/spu/spu_mix_shared.h
+	@mkdir -p $(@D)
+	$(SPU_CC) $(SPU_CFLAGS) $(SPU_LDFLAGS) -o $@ src/ps3/spu/spu_mix.c $(SPU_LIBS)
+
+$(SPU_MIX_OBJ): $(SPU_MIX_ELF)
+	@mkdir -p $(@D)
+	$(BIN2S) -a 128 $(SPU_MIX_ELF) | $(PPU_AS) -o $@
+
+$(ELF): $(SETJMP_OBJ) $(OBJECTS) $(SPU_MIX_OBJ)
+	$(CC) $(LDFLAGS) -o $@ $(SETJMP_OBJ) $(OBJECTS) $(SPU_MIX_OBJ) $(LIBS)
 
 self: $(ELF)
 	$(SPRXLINKER) $(ELF)
@@ -131,18 +155,18 @@ pkg: $(ELF)
 linkcheck: $(ELF)
 	bash tools/ps3/linkcheck.sh $(ELF)
 
-undef: $(SETJMP_OBJ) $(OBJECTS)
-	@$(CC) $(LDFLAGS) -o $(BUILD)/undef.elf $(SETJMP_OBJ) $(OBJECTS) $(LIBS) > $(BUILD)/undef.log 2>&1 || true
+undef: $(SETJMP_OBJ) $(OBJECTS) $(SPU_MIX_OBJ)
+	@$(CC) $(LDFLAGS) -o $(BUILD)/undef.elf $(SETJMP_OBJ) $(OBJECTS) $(SPU_MIX_OBJ) $(LIBS) > $(BUILD)/undef.log 2>&1 || true
 	bash tools/ps3/undef.sh $(BUILD)/undef.log
 
-$(BUILD)/tocprobe.elf: $(SETJMP_OBJ) $(OBJECTS)
-	$(CC) $(LDFLAGS) -Wl,--unresolved-symbols=ignore-all -o $@ $(SETJMP_OBJ) $(OBJECTS) $(LIBS)
+$(BUILD)/tocprobe.elf: $(SETJMP_OBJ) $(OBJECTS) $(SPU_MIX_OBJ)
+	$(CC) $(LDFLAGS) -Wl,--unresolved-symbols=ignore-all -o $@ $(SETJMP_OBJ) $(OBJECTS) $(SPU_MIX_OBJ) $(LIBS)
 
 tocprobe: $(BUILD)/tocprobe.elf
 	bash tools/ps3/linkcheck.sh $(BUILD)/tocprobe.elf
 
 clean:
-	rm -rf build build_dbg
+	rm -rf build build_dbg build_prof
 
 # Header dependencies from -MMD, so a header edit rebuilds every object that uses it.
 -include $(OBJECTS:.o=.d)

@@ -39,6 +39,9 @@
 #include "../st_stuff.h"
 #include "../i_system.h"
 #include "../m_cheat.h"
+#ifdef _PS3
+#include "../ps3/ps3_perf.h"
+#endif
 
 #ifdef ESLOPE
 #include "../p_slopes.h"
@@ -2006,6 +2009,9 @@ static boolean CheckClip(sector_t * afrontsector, sector_t * abacksector)
 void HWR_AddLine(seg_t *line)
 {
 	angle_t angle1, angle2;
+#ifdef _PS3
+	boolean visible;
+#endif
 
 	// SoM: Backsector needs to be run through R_FakeFlat
 	static sector_t tempsec;
@@ -2032,7 +2038,14 @@ void HWR_AddLine(seg_t *line)
 		return;
 
 	// PrBoom: use REAL clipping math YAYYYYYYY!!!
+#ifdef _PS3
+	PS3_Perf_Begin(PS3_PERF_CLIP);
+	visible = gld_clipper_SafeCheckRange(angle2, angle1);
+	PS3_Perf_End(PS3_PERF_CLIP);
+	if (!visible)
+#else
 	if (!gld_clipper_SafeCheckRange(angle2, angle1))
+#endif
 		return;
 
 	checkforemptylines = true;
@@ -2040,13 +2053,27 @@ void HWR_AddLine(seg_t *line)
 	gr_backsector = line->backsector;
 
 	if (!line->backsector)
+#ifdef _PS3
+	{
+		PS3_Perf_Begin(PS3_PERF_CLIP);
 		gld_clipper_SafeAddClipRange(angle2, angle1);
+		PS3_Perf_End(PS3_PERF_CLIP);
+	}
+#else
+		gld_clipper_SafeAddClipRange(angle2, angle1);
+#endif
 	else
 	{
 		gr_backsector = R_FakeFlat(gr_backsector, &tempsec, NULL, NULL, true);
 		if (CheckClip(gr_frontsector, gr_backsector))
 		{
+#ifdef _PS3
+			PS3_Perf_Begin(PS3_PERF_CLIP);
+#endif
 			gld_clipper_SafeAddClipRange(angle2, angle1);
+#ifdef _PS3
+			PS3_Perf_End(PS3_PERF_CLIP);
+#endif
 			checkforemptylines = false;
 		}
 		// Reject empty lines used for triggers and special events.
@@ -2057,7 +2084,14 @@ void HWR_AddLine(seg_t *line)
 			return;
     }
 
+#ifdef _PS3
+	PS3_Perf_Begin(PS3_PERF_SEG);
+#endif
 	HWR_ProcessSeg(); // Doesn't need arguments because they're defined globally :D
+#ifdef _PS3
+	PS3_Perf_End(PS3_PERF_SEG);
+	PS3_Perf_Count(PS3_PERF_CNT_SEGS, 1);
+#endif
 	return;
 }
 
@@ -2393,6 +2427,10 @@ void HWR_Subsector(size_t num)
 	extracolormap_t *ceilingcolormap;
 	ffloor_t *rover;
 
+#ifdef _PS3
+	PS3_Perf_Begin(PS3_PERF_SUBSETUP);
+#endif
+
 #ifdef PARANOIA //no risk while developing, enough debugging nights!
 	if (num >= addsubsector)
 		I_Error("HWR_Subsector: ss %s with numss = %s, addss = %s\n",
@@ -2507,6 +2545,10 @@ void HWR_Subsector(size_t num)
 
 	sub->sector->extra_colormap = gr_frontsector->extra_colormap;
 
+#ifdef _PS3
+	PS3_Perf_End(PS3_PERF_SUBSETUP);
+#endif
+
 	// render floor ?
 	// yeah, easy backface cull! :)
 	if (cullFloorHeight < viewz)
@@ -2516,11 +2558,17 @@ void HWR_Subsector(size_t num)
 			if (sub->validcount != validcount)
 			{
 				HWR_GetFlat(levelflats[gr_frontsector->floorpic].lumpnum, R_NoEncore(gr_frontsector, false));
+#ifdef _PS3
+				PS3_Perf_Begin(PS3_PERF_PLANES);
+#endif
 				HWR_RenderPlane(&extrasubsectors[num], false,
 					// Hack to make things continue to work around slopes.
 					locFloorHeight == cullFloorHeight ? locFloorHeight : gr_frontsector->floorheight,
 					// We now return you to your regularly scheduled rendering.
 					PF_Occlude, floorlightlevel, levelflats[gr_frontsector->floorpic].lumpnum, NULL, 255, floorcolormap);
+#ifdef _PS3
+				PS3_Perf_End(PS3_PERF_PLANES);
+#endif
 			}
 		}
 	}
@@ -2532,15 +2580,24 @@ void HWR_Subsector(size_t num)
 			if (sub->validcount != validcount)
 			{
 				HWR_GetFlat(levelflats[gr_frontsector->ceilingpic].lumpnum, R_NoEncore(gr_frontsector, true));
+#ifdef _PS3
+				PS3_Perf_Begin(PS3_PERF_PLANES);
+#endif
 				HWR_RenderPlane(&extrasubsectors[num], true,
 					// Hack to make things continue to work around slopes.
 					locCeilingHeight == cullCeilingHeight ? locCeilingHeight : gr_frontsector->ceilingheight,
 					// We now return you to your regularly scheduled rendering.
 					PF_Occlude, ceilinglightlevel, levelflats[gr_frontsector->ceilingpic].lumpnum,NULL, 255, ceilingcolormap);
+#ifdef _PS3
+				PS3_Perf_End(PS3_PERF_PLANES);
+#endif
 			}
 		}
 	}
 
+#ifdef _PS3
+	PS3_Perf_Begin(PS3_PERF_FOFLOOP);
+#endif
 	if (gr_frontsector->ffloors)
 	{
 		/// \todo fix light, xoffs, yoffs, extracolormap ?
@@ -2601,8 +2658,14 @@ void HWR_Subsector(size_t num)
 				{
 					HWR_GetFlat(levelflats[*rover->bottompic].lumpnum, R_NoEncore(gr_frontsector, false));
 					light = R_GetPlaneLight(gr_frontsector, centerHeight, viewz < cullHeight ? true : false);
+#ifdef _PS3
+					PS3_Perf_Begin(PS3_PERF_PLANES);
+#endif
 					HWR_RenderPlane(&extrasubsectors[num], false, *rover->bottomheight, (rover->flags & FF_RIPPLE ? PF_Ripple : 0)|PF_Occlude, *gr_frontsector->lightlist[light].lightlevel, levelflats[*rover->bottompic].lumpnum,
 					                rover->master->frontsector, 255, gr_frontsector->lightlist[light].extra_colormap);
+#ifdef _PS3
+					PS3_Perf_End(PS3_PERF_PLANES);
+#endif
 				}
 			}
 
@@ -2653,12 +2716,21 @@ void HWR_Subsector(size_t num)
 				{
 					HWR_GetFlat(levelflats[*rover->toppic].lumpnum, R_NoEncore(gr_frontsector, true));
 					light = R_GetPlaneLight(gr_frontsector, centerHeight, viewz < cullHeight ? true : false);
+#ifdef _PS3
+					PS3_Perf_Begin(PS3_PERF_PLANES);
+#endif
 					HWR_RenderPlane(&extrasubsectors[num], true, *rover->topheight, (rover->flags & FF_RIPPLE ? PF_Ripple : 0)|PF_Occlude, *gr_frontsector->lightlist[light].lightlevel, levelflats[*rover->toppic].lumpnum,
 					                  rover->master->frontsector, 255, gr_frontsector->lightlist[light].extra_colormap);
+#ifdef _PS3
+					PS3_Perf_End(PS3_PERF_PLANES);
+#endif
 				}
 			}
 		}
 	}
+#ifdef _PS3
+	PS3_Perf_End(PS3_PERF_FOFLOOP);
+#endif
 
 #ifdef POLYOBJECTS
 	// Draw all the polyobjects in this subsector
@@ -2666,6 +2738,9 @@ void HWR_Subsector(size_t num)
 	{
 		polyobj_t *po = sub->polyList;
 
+#ifdef _PS3
+		PS3_Perf_Begin(PS3_PERF_POLYOBJ);
+#endif
 		numpolys = 0;
 
 		// Count all the polyobjects, reset the list, and recount them
@@ -2679,14 +2754,29 @@ void HWR_Subsector(size_t num)
 		R_SortPolyObjects(sub);
 
 		// Draw polyobject lines.
+#ifdef _PS3
+		PS3_Perf_Begin(PS3_PERF_WALLS);
+#endif
 		HWR_AddPolyObjectSegs();
+#ifdef _PS3
+		PS3_Perf_End(PS3_PERF_WALLS);
+#endif
 
 #ifdef POLYOBJECTS_PLANES
 		if (sub->validcount != validcount) // This validcount situation seems to let us know that the floors have already been drawn.
 		{
 			// Draw polyobject planes
+#ifdef _PS3
+				PS3_Perf_Begin(PS3_PERF_PLANES);
+#endif
 			HWR_AddPolyObjectPlanes();
+#ifdef _PS3
+				PS3_Perf_End(PS3_PERF_PLANES);
+#endif
 		}
+#endif
+#ifdef _PS3
+		PS3_Perf_End(PS3_PERF_POLYOBJ);
 #endif
 	}
 #endif
@@ -2699,7 +2789,13 @@ void HWR_Subsector(size_t num)
 	{
 		// draw sprites first, coz they are clipped to the solidsegs of
 		// subsectors more 'in front'
+#ifdef _PS3
+		PS3_Perf_Begin(PS3_PERF_ADDSPR);
+#endif
 		HWR_AddSprites(gr_frontsector);
+#ifdef _PS3
+		PS3_Perf_End(PS3_PERF_ADDSPR);
+#endif
 
 		//Hurdler: at this point validcount must be the same, but is not because
 		//         gr_frontsector doesn't point anymore to sub->sector due to
@@ -2709,6 +2805,9 @@ void HWR_Subsector(size_t num)
 		//         without talking about the overdraw of course.
 		sub->sector->validcount = validcount;/// \todo fix that in a better way
 
+#ifdef _PS3
+		PS3_Perf_Begin(PS3_PERF_WALLS);
+#endif
 		while (count--)
 		{
 #ifdef POLYOBJECTS
@@ -2717,6 +2816,9 @@ void HWR_Subsector(size_t num)
 				HWR_AddLine(line);
 				line++;
 		}
+#ifdef _PS3
+		PS3_Perf_End(PS3_PERF_WALLS);
+#endif
 	}
 
 	sub->validcount = validcount;
@@ -2733,12 +2835,24 @@ void HWR_RenderBSPNode(INT32 bspnum)
 
 	// Decide which side the view point is on
 	INT32 side;
+#ifdef _PS3
+	boolean visible;
+#endif
 
 	// Found a subsector?
 	if (bspnum & NF_SUBSECTOR)
 	{
 		if (bspnum != -1)
+		{
+#ifdef _PS3
+			PS3_Perf_Begin(PS3_PERF_SUBSECTOR);
+#endif
 			HWR_Subsector(bspnum&(~NF_SUBSECTOR));
+#ifdef _PS3
+			PS3_Perf_End(PS3_PERF_SUBSECTOR);
+			PS3_Perf_Count(PS3_PERF_CNT_SUBSECTORS, 1);
+#endif
+		}
 		return;
 	}
 
@@ -2749,7 +2863,15 @@ void HWR_RenderBSPNode(INT32 bspnum)
 	HWR_RenderBSPNode(bsp->children[side]);
 
 	// Possibly divide back space.
+#ifdef _PS3
+	PS3_Perf_Begin(PS3_PERF_BBOX);
+	visible = HWR_CheckBBox(bsp->bbox[side^1]);
+	PS3_Perf_End(PS3_PERF_BBOX);
+	PS3_Perf_Count(PS3_PERF_CNT_BBOX, 1);
+	if (visible)
+#else
 	if (HWR_CheckBBox(bsp->bbox[side^1]))
+#endif
 		HWR_RenderBSPNode(bsp->children[side^1]);
 }
 
@@ -3112,12 +3234,24 @@ static void HWR_SplitSprite(gr_vissprite_t *spr)
 	if (hires)
 		this_scale = this_scale * FIXED_TO_FLOAT(((skin_t *)spr->mobj->skin)->highresscale);
 
+#ifdef _PS3
+	PS3_Perf_Begin(PS3_PERF_SPR_PATCH);
+#endif
 	gpatch = W_CachePatchNum(spr->patchlumpnum, PU_CACHE);
+#ifdef _PS3
+	PS3_Perf_End(PS3_PERF_SPR_PATCH);
+#endif
 
 	// cache the patch in the graphics card memory
 	//12/12/99: Hurdler: same comment as above (for md2)
 	//Hurdler: 25/04/2000: now support colormap in hardware mode
+#ifdef _PS3
+	PS3_Perf_Begin(PS3_PERF_SPR_MAPPED);
+#endif
 	HWR_GetMappedPatch(gpatch, spr->colormap);
+#ifdef _PS3
+	PS3_Perf_End(PS3_PERF_SPR_MAPPED);
+#endif
 
 	// Draw shadow BEFORE sprite
 	if (cv_shadow.value // Shadows enabled
@@ -3128,7 +3262,13 @@ static void HWR_SplitSprite(gr_vissprite_t *spr)
 		////////////////////
 		// SHADOW SPRITE! //
 		////////////////////
+#ifdef _PS3
+		PS3_Perf_Begin(PS3_PERF_SHADOW);
+#endif
 		HWR_DrawSpriteShadow(spr, gpatch, this_scale);
+#ifdef _PS3
+		PS3_Perf_End(PS3_PERF_SHADOW);
+#endif
 	}
 
 	baseWallVerts[0].x = baseWallVerts[3].x = spr->x1;
@@ -3376,7 +3516,13 @@ static void HWR_SplitSprite(gr_vissprite_t *spr)
 		}
 #endif
 
+#ifdef _PS3
+		PS3_Perf_Begin(PS3_PERF_SPR_LIGHT);
+#endif
 		HWR_Lighting(&Surf, lightlevel, colormap);
+#ifdef _PS3
+		PS3_Perf_End(PS3_PERF_SPR_LIGHT);
+#endif
 
 		Surf.PolyColor.s.alpha = alpha;
 
@@ -3416,7 +3562,13 @@ static void HWR_SplitSprite(gr_vissprite_t *spr)
 	wallVerts[0].y = wallVerts[1].y = bot;
 #endif
 
+#ifdef _PS3
+	PS3_Perf_Begin(PS3_PERF_SPR_LIGHT);
+#endif
 	HWR_Lighting(&Surf, lightlevel, colormap);
+#ifdef _PS3
+	PS3_Perf_End(PS3_PERF_SPR_LIGHT);
+#endif
 
 	Surf.PolyColor.s.alpha = alpha;
 
@@ -3449,7 +3601,13 @@ static void HWR_DrawSprite(gr_vissprite_t *spr)
 
 	if (spr->mobj->subsector->sector->numlights)
 	{
+#ifdef _PS3
+		PS3_Perf_Begin(PS3_PERF_SPR_SPLIT);
+#endif
 		HWR_SplitSprite(spr);
+#ifdef _PS3
+		PS3_Perf_End(PS3_PERF_SPR_SPLIT);
+#endif
 		return;
 	}
 
@@ -3459,7 +3617,13 @@ static void HWR_DrawSprite(gr_vissprite_t *spr)
 	//          sure to do it the right way. So actually, we keep normal sprite
 	//          in memory and we add the md2 model if it exists for that sprite
 
+#ifdef _PS3
+	PS3_Perf_Begin(PS3_PERF_SPR_PATCH);
+#endif
 	gpatch = W_CachePatchNum(spr->patchlumpnum, PU_CACHE);
+#ifdef _PS3
+	PS3_Perf_End(PS3_PERF_SPR_PATCH);
+#endif
 
 	// create the sprite billboard
 	//
@@ -3504,7 +3668,13 @@ static void HWR_DrawSprite(gr_vissprite_t *spr)
 	// cache the patch in the graphics card memory
 	//12/12/99: Hurdler: same comment as above (for md2)
 	//Hurdler: 25/04/2000: now support colormap in hardware mode
+#ifdef _PS3
+	PS3_Perf_Begin(PS3_PERF_SPR_MAPPED);
+#endif
 	HWR_GetMappedPatch(gpatch, spr->colormap);
+#ifdef _PS3
+	PS3_Perf_End(PS3_PERF_SPR_MAPPED);
+#endif
 
 	// Draw shadow BEFORE sprite
 	if (cv_shadow.value // Shadows enabled
@@ -3515,7 +3685,13 @@ static void HWR_DrawSprite(gr_vissprite_t *spr)
 		////////////////////
 		// SHADOW SPRITE! //
 		////////////////////
+#ifdef _PS3
+		PS3_Perf_Begin(PS3_PERF_SHADOW);
+#endif
 		HWR_DrawSpriteShadow(spr, gpatch, this_scale);
+#ifdef _PS3
+		PS3_Perf_End(PS3_PERF_SHADOW);
+#endif
 	}
 
 	// Let dispoffset work first since this adjust each vertex
@@ -3548,7 +3724,13 @@ static void HWR_DrawSprite(gr_vissprite_t *spr)
 		if (!(spr->mobj->frame & FF_FULLBRIGHT))
 			lightlevel = sector->lightlevel > 255 ? 255 : sector->lightlevel;
 
+#ifdef _PS3
+		PS3_Perf_Begin(PS3_PERF_SPR_LIGHT);
+#endif
 		HWR_Lighting(&Surf, lightlevel, colormap);
+#ifdef _PS3
+		PS3_Perf_End(PS3_PERF_SPR_LIGHT);
+#endif
 	}
 
 	{
@@ -3595,7 +3777,13 @@ static inline void HWR_DrawPrecipitationSprite(gr_vissprite_t *spr)
 		return;
 
 	// cache sprite graphics
+#ifdef _PS3
+	PS3_Perf_Begin(PS3_PERF_SPR_PATCH);
+#endif
 	gpatch = W_CachePatchNum(spr->patchlumpnum, PU_CACHE);
+#ifdef _PS3
+	PS3_Perf_End(PS3_PERF_SPR_PATCH);
+#endif
 
 	// create the sprite billboard
 	//
@@ -3625,7 +3813,13 @@ static inline void HWR_DrawPrecipitationSprite(gr_vissprite_t *spr)
 	// cache the patch in the graphics card memory
 	//12/12/99: Hurdler: same comment as above (for md2)
 	//Hurdler: 25/04/2000: now support colormap in hardware mode
+#ifdef _PS3
+	PS3_Perf_Begin(PS3_PERF_SPR_MAPPED);
+#endif
 	HWR_GetMappedPatch(gpatch, spr->colormap);
+#ifdef _PS3
+	PS3_Perf_End(PS3_PERF_SPR_MAPPED);
+#endif
 
 	// colormap test
 	{
@@ -3654,7 +3848,13 @@ static inline void HWR_DrawPrecipitationSprite(gr_vissprite_t *spr)
 				colormap = sector->extra_colormap;
 		}
 
+#ifdef _PS3
+		PS3_Perf_Begin(PS3_PERF_SPR_LIGHT);
+#endif
 		HWR_Lighting(&Surf, lightlevel, colormap);
+#ifdef _PS3
+		PS3_Perf_End(PS3_PERF_SPR_LIGHT);
+#endif
 	}
 
 	if (spr->mobj->flags2 & MF2_SHADOW)
@@ -4017,22 +4217,62 @@ void HWR_DrawSprites(void)
 	{
 		gr_vissprite_t *spr = gr_vsprorder[i];
 		if (spr->precip)
+		{
+#ifdef _PS3
+			PS3_Perf_Begin(PS3_PERF_SPR_PRECIP);
+#endif
 			HWR_DrawPrecipitationSprite(spr);
+#ifdef _PS3
+			PS3_Perf_End(PS3_PERF_SPR_PRECIP);
+#endif
+		}
 		else
 			if (spr->mobj && spr->mobj->skin && spr->mobj->sprite == SPR_PLAY)
 			{
 				// 8/1/19: Only don't display player models if no default SPR_PLAY is found.
 				if (!cv_grmdls.value || ((md2_playermodels[(skin_t*)spr->mobj->skin-skins].notfound || md2_playermodels[(skin_t*)spr->mobj->skin-skins].scale < 0.0f) && ((!cv_grfallbackplayermodel.value) || md2_models[SPR_PLAY].notfound || md2_models[SPR_PLAY].scale < 0.0f)) || spr->mobj->state == &states[S_PLAY_SIGN])
+				{
+#ifdef _PS3
+					PS3_Perf_Begin(PS3_PERF_SPR_PLAIN);
+#endif
 					HWR_DrawSprite(spr);
+#ifdef _PS3
+					PS3_Perf_End(PS3_PERF_SPR_PLAIN);
+#endif
+				}
 				else
+				{
+#ifdef _PS3
+					PS3_Perf_Begin(PS3_PERF_SPR_MD2);
+#endif
 					HWR_DrawMD2(spr);
+#ifdef _PS3
+					PS3_Perf_End(PS3_PERF_SPR_MD2);
+#endif
+				}
 			}
 			else
 			{
 				if (!cv_grmdls.value || md2_models[spr->mobj->sprite].notfound || md2_models[spr->mobj->sprite].scale < 0.0f)
+				{
+#ifdef _PS3
+					PS3_Perf_Begin(PS3_PERF_SPR_PLAIN);
+#endif
 					HWR_DrawSprite(spr);
+#ifdef _PS3
+					PS3_Perf_End(PS3_PERF_SPR_PLAIN);
+#endif
+				}
 				else
+				{
+#ifdef _PS3
+					PS3_Perf_Begin(PS3_PERF_SPR_MD2);
+#endif
 					HWR_DrawMD2(spr);
+#ifdef _PS3
+					PS3_Perf_End(PS3_PERF_SPR_MD2);
+#endif
+				}
 			}
 	}
 }
@@ -4740,25 +4980,61 @@ void HWR_RenderFrame(INT32 viewnumber, player_t *player, boolean skybox)
 	validcount++;
 
 	// Recursively "render" the BSP tree.
+#ifdef _PS3
+	PS3_Perf_Begin(PS3_PERF_BSP);
+#endif
 	HWR_RenderBSPNode((INT32)numnodes-1);
+#ifdef _PS3
+	PS3_Perf_End(PS3_PERF_BSP);
+#endif
 
+#ifdef _PS3
+	PS3_Perf_Begin(PS3_PERF_BATCH);
+#endif
 	if (cv_grbatching.value)
 	{
 		int dummy = 0;// the vars in RenderBatches are meant for render stats. But we don't have that stuff in this branch
 					// so that stuff could be removed...
 		HWD.pfnRenderBatches(&dummy, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy);
 	}
+#ifdef _PS3
+	PS3_Perf_End(PS3_PERF_BATCH);
+#endif
 
 	// Check for new console commands.
 	// this was removed since it caused crashes on leaving record attack with models on since it was removing mobjs that were about to be rendered
 	//NetUpdate();
 
 	// Draw MD2 and sprites
+#ifdef _PS3
+	PS3_Perf_Begin(PS3_PERF_SPRITES);
+#endif
+#ifdef _PS3
+	PS3_Perf_Begin(PS3_PERF_SORTSPR);
+#endif
 	HWR_SortVisSprites();
+#ifdef _PS3
+	PS3_Perf_End(PS3_PERF_SORTSPR);
+	PS3_Perf_Begin(PS3_PERF_DRAWSPR);
+#endif
 	HWR_DrawSprites();
+#ifdef _PS3
+	PS3_Perf_End(PS3_PERF_DRAWSPR);
+#endif
 
 	if (numplanes || numpolyplanes || numwalls) // Render FOFs and translucent walls after everything
+	{
+#ifdef _PS3
+		PS3_Perf_Begin(PS3_PERF_NODES);
+#endif
 		HWR_RenderDrawNodes();
+#ifdef _PS3
+		PS3_Perf_End(PS3_PERF_NODES);
+#endif
+	}
+#ifdef _PS3
+	PS3_Perf_End(PS3_PERF_SPRITES);
+#endif
 
 	// Unset transform and shader
 	HWD.pfnSetTransform(NULL);

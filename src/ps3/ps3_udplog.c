@@ -1,4 +1,4 @@
-#ifdef PS3_DEBUG
+#if defined(PS3_DEBUG) || defined(PS3_PROFILE)
 
 #include <stdio.h>
 #include <string.h>

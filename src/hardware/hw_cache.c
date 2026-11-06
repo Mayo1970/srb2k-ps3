@@ -25,6 +25,9 @@
 #include "../z_zone.h"
 #include "../v_video.h"
 #include "../r_draw.h"
+#ifdef _PS3
+#include "../ps3/ps3_perf.h"
+#endif
 
 // Values set after a call to HWR_ResizeBlock()
 static INT32 blocksize, blockwidth, blockheight;
@@ -590,7 +593,16 @@ GLTexture_t *HWR_GetTexture(INT32 tex)
 	grtex = &gr_textures[tex];
 
 	if (!grtex->mipmap.grInfo.data && !grtex->mipmap.downloaded)
-		HWR_GenerateTexture(tex, grtex);
+		{
+#ifdef _PS3
+			PS3_Perf_Begin(PS3_PERF_TEXGEN);
+#endif
+			HWR_GenerateTexture(tex, grtex);
+#ifdef _PS3
+			PS3_Perf_End(PS3_PERF_TEXGEN);
+			PS3_Perf_Count(PS3_PERF_CNT_TEXGEN, 1);
+#endif
+		}
 
 	HWD.pfnSetTexture(&grtex->mipmap);
 
@@ -682,7 +694,16 @@ void HWR_GetFlat(lumpnum_t flatlumpnum, boolean noencoremap)
 
 
 	if (!grmip->downloaded && !grmip->grInfo.data)
-		HWR_CacheFlat(grmip, flatlumpnum);
+		{
+#ifdef _PS3
+			PS3_Perf_Begin(PS3_PERF_FLATGEN);
+#endif
+			HWR_CacheFlat(grmip, flatlumpnum);
+#ifdef _PS3
+			PS3_Perf_End(PS3_PERF_FLATGEN);
+			PS3_Perf_Count(PS3_PERF_CNT_FLATGEN, 1);
+#endif
+		}
 
 	HWD.pfnSetTexture(grmip);
 
@@ -699,7 +720,14 @@ static void HWR_LoadMappedPatch(GLMipmap_t *grmip, GLPatch_t *gpatch)
 	if (!grmip->downloaded && !grmip->grInfo.data)
 	{
 		patch_t *patch = W_CacheLumpNumPwad(gpatch->wadnum, gpatch->lumpnum, PU_STATIC);
+#ifdef _PS3
+		PS3_Perf_Begin(PS3_PERF_PATCHGEN);
+#endif
 		HWR_MakePatch(patch, gpatch, grmip, true);
+#ifdef _PS3
+		PS3_Perf_End(PS3_PERF_PATCHGEN);
+		PS3_Perf_Count(PS3_PERF_CNT_PATCHGEN, 1);
+#endif
 
 		Z_Free(patch);
 	}
@@ -721,7 +749,14 @@ void HWR_GetPatch(GLPatch_t *gpatch)
 		// load the software patch, PU_STATIC or the Z_Malloc for hardware patch will
 		// flush the software patch before the conversion! oh yeah I suffered
 		patch_t *patch = W_CacheLumpNumPwad(gpatch->wadnum, gpatch->lumpnum, PU_STATIC);
+#ifdef _PS3
+		PS3_Perf_Begin(PS3_PERF_PATCHGEN);
+#endif
 		HWR_MakePatch(patch, gpatch, gpatch->mipmap, true);
+#ifdef _PS3
+		PS3_Perf_End(PS3_PERF_PATCHGEN);
+		PS3_Perf_Count(PS3_PERF_CNT_PATCHGEN, 1);
+#endif
 
 		// this is inefficient.. but the hardware patch in heap is purgeable so it should
 		// not fragment memory, and besides the REAL cache here is the hardware memory

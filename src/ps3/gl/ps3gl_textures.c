@@ -47,6 +47,7 @@ static void create_dummy_texture(void)
 
 void ps3gl_textures_init(void)
 {
+    ps3gl_flush_pending();
     for (int i = 0; i < PS3GL_MAX_TEXTURES; i++) {
         ps3gl.textures[i].glname = -1;
         ps3gl.textures[i].data   = NULL;
@@ -58,6 +59,7 @@ void ps3gl_textures_init(void)
 
 void ps3gl_textures_shutdown(void)
 {
+    ps3gl_flush_pending();
     for (int i = 0; i < PS3GL_MAX_TEXTURES; i++) {
         if (ps3gl.textures[i].data) {
             rsxFree(ps3gl.textures[i].data);
@@ -138,6 +140,7 @@ void ps3gl_GenTextures(GLsizei n, GLuint *textures)
 
 void ps3gl_DeleteTextures(GLsizei n, const GLuint *textures)
 {
+    ps3gl_flush_pending();
     if (!textures) return;
     for (int i = 0; i < n; i++) {
         ps3gl_texture_t *t = ps3gl_texture_find(textures[i]);
@@ -164,21 +167,19 @@ void ps3gl_DeleteTextures(GLsizei n, const GLuint *textures)
 
 void ps3gl_BindTexture(GLenum target, GLuint texture)
 {
+    ps3gl_tmu_t *tmu = &ps3gl.tmu[ps3gl.active_tmu];
+    ps3gl_texture_t *t = NULL;
     (void)target; /* only GL_TEXTURE_2D supported */
-    if (texture == 0) {
-        if (ps3gl.tmu[ps3gl.active_tmu].bound != NULL)
-            ps3gl.tmu[ps3gl.active_tmu].dirty = 1;
-        ps3gl.tmu[ps3gl.active_tmu].bound = NULL;
-        return;
+    if (texture != 0) {
+        t = ps3gl_texture_find(texture);
+        if (!t) {
+            t = ps3gl_texture_alloc(texture);
+        }
     }
-
-    ps3gl_texture_t *t = ps3gl_texture_find(texture);
-    if (!t) {
-        t = ps3gl_texture_alloc(texture);
-    }
-    if (ps3gl.tmu[ps3gl.active_tmu].bound != t)
-        ps3gl.tmu[ps3gl.active_tmu].dirty = 1;
-    ps3gl.tmu[ps3gl.active_tmu].bound = t;
+    if (tmu->bound == t) return;
+    ps3gl_flush_pending();
+    tmu->dirty = 1;
+    tmu->bound = t;
 }
 
 /* Pixel format helpers */
@@ -395,6 +396,7 @@ void ps3gl_TexImage2D(GLenum target, GLint level, GLint internalformat,
                       GLsizei width, GLsizei height, GLint border,
                       GLenum format, GLenum type, const void *pixels)
 {
+    ps3gl_flush_pending();
     (void)target; (void)border; (void)type;
 
     if (level < 0 || width <= 0 || height <= 0) return;
@@ -423,6 +425,7 @@ void ps3gl_TexImage2D(GLenum target, GLint level, GLint internalformat,
 GLint ps3gl_gluBuild2DMipmaps(GLenum target, GLint internalformat, GLsizei width, GLsizei height,
                               GLenum format, GLenum type, const void *data)
 {
+    ps3gl_flush_pending();
     ps3gl_texture_t *t = ps3gl.tmu[ps3gl.active_tmu].bound;
     const uint8_t *src = (const uint8_t *)data;
     uint8_t *prev = NULL;
@@ -465,6 +468,7 @@ void ps3gl_TexSubImage2D(GLenum target, GLint level, GLint xoff, GLint yoff,
                          GLsizei w, GLsizei h, GLenum format, GLenum type,
                          const void *pixels)
 {
+    ps3gl_flush_pending();
     (void)target; (void)type;
     if (level != 0 || !pixels) return;
 
@@ -509,6 +513,7 @@ void ps3gl_TexSubImage2D(GLenum target, GLint level, GLint xoff, GLint yoff,
 
 uint8_t *ps3gl_TexturePixels(GLuint name, uint32_t *pitch)
 {
+    ps3gl_flush_pending();
     ps3gl_texture_t *t = ps3gl_texture_find(name);
     if (pitch) *pitch = t ? (uint32_t)t->width * 4 : 0;
     return t ? t->data : NULL;
@@ -517,6 +522,7 @@ uint8_t *ps3gl_TexturePixels(GLuint name, uint32_t *pitch)
 void ps3gl_CopyTexImage2D(GLenum target, GLint level, GLenum internalformat,
                           GLint x, GLint y, GLsizei w, GLsizei h, GLint border)
 {
+    ps3gl_flush_pending();
     ps3gl_texture_t *t = ps3gl.tmu[ps3gl.active_tmu].bound;
     (void)target; (void)border;
 
@@ -534,6 +540,7 @@ void ps3gl_CopyTexSubImage2D(GLenum target, GLint level, GLint xoff,
                               GLint yoff, GLint x, GLint y,
                               GLsizei w, GLsizei h)
 {
+    ps3gl_flush_pending();
     ps3gl_texture_t *t = ps3gl.tmu[ps3gl.active_tmu].bound;
     (void)target;
 
@@ -586,12 +593,14 @@ static void tex_param(GLenum pname, GLint param)
 
 void ps3gl_TexParameterf(GLenum target, GLenum pname, GLfloat param)
 {
+    ps3gl_flush_pending();
     (void)target;
     tex_param(pname, (GLint)param);
 }
 
 void ps3gl_TexParameteri(GLenum target, GLenum pname, GLint param)
 {
+    ps3gl_flush_pending();
     (void)target;
     tex_param(pname, param);
 }
@@ -600,6 +609,7 @@ void ps3gl_TexParameteri(GLenum target, GLenum pname, GLint param)
 
 void ps3gl_TexEnvf(GLenum target, GLenum pname, GLfloat param)
 {
+    ps3gl_flush_pending();
     (void)target;
     if (pname != GL_TEXTURE_ENV_MODE) return;
 
@@ -619,6 +629,7 @@ void ps3gl_TexEnvf(GLenum target, GLenum pname, GLfloat param)
 
 void ps3gl_TexEnvi(GLenum target, GLenum pname, GLint param)
 {
+    ps3gl_flush_pending();
     ps3gl_TexEnvf(target, pname, (GLfloat)param);
 }
 
@@ -626,6 +637,7 @@ void ps3gl_TexEnvi(GLenum target, GLenum pname, GLint param)
 
 void ps3gl_ActiveTextureARB(GLenum texture)
 {
+    ps3gl_flush_pending();
     int tmu = (int)(texture - GL_TEXTURE0_ARB);
     if (tmu >= 0 && tmu < PS3GL_MAX_TMUS)
         ps3gl.active_tmu = tmu;
@@ -640,6 +652,7 @@ void ps3gl_ClientActiveTextureARB(GLenum texture)
 
 void ps3gl_PixelStorei(GLenum pname, GLint param)
 {
+    ps3gl_flush_pending();
     (void)pname; (void)param;
 }
 
