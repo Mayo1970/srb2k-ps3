@@ -1,0 +1,39 @@
+# Build output
+*.o
+*.a
+*.d
+*.elf
+*.self
+*.fself
+*.pkg
+*.sfo
+EBOOT.BIN
+PARAM.SFO
+build/
+objs/
+bin/
+
+# PS3 game data / assets
+*.kart
+*.pk3
+*.wad
+*.srb
+
+# Python
+__pycache__/
+*.pyc
+
+# Logs and temp
+*.log
+*.tmp
+*.bak
+*.orig
+*.rej
+
+# OS / editor
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.swp
