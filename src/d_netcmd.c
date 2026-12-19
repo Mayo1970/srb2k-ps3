@@ -51,6 +51,7 @@
 #include "y_inter.h"
 #ifdef _PS3
 #include "ps3/ps3_perf.h"
+#include "ps3/ps3_spubatch.h"
 #endif
 
 #ifdef NETGAME_DEVMODE
@@ -842,6 +843,10 @@ void D_RegisterClientCommands(void)
 #ifdef _PS3
 	D_SetPS3PlayerNameDefault();
 	CV_RegisterVar(&cv_ps3perf);
+	CV_RegisterVar(&cv_ps3perffine);
+	CV_RegisterVar(&cv_ps3atlas);
+	CV_RegisterVar(&cv_ps3sprbatch);
+	CV_RegisterVar(&cv_ps3spubatch);
 #endif
 	CV_RegisterVar(&cv_playername);
 	CV_RegisterVar(&cv_playercolor);

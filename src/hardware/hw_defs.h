@@ -133,6 +133,9 @@ typedef struct gr_vissprite_s
    //Hurdler: 25/04/2000: now support colormap in hardware mode
 	UINT8 *colormap;
 	INT32 dispoffset; // copy of info->dispoffset, affects ordering but not drawing
+#ifdef _PS3
+	float basey; // a drop's own height, so drawing it needs no second interpolation
+#endif
 } gr_vissprite_t;
 
 // Kart features

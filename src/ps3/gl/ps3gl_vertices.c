@@ -2,6 +2,7 @@
 
 #include "ps3gl.h"
 #include "../ps3_perf.h"
+#include "../ps3_rsx.h"
 #include <stdio.h>
 
 /* Forward declaration from ps3gl_matrices.c */
@@ -73,6 +74,36 @@ void *ps3gl_vring_alloc_bytes(uint32_t bytes, uint32_t align, uint32_t *out_offs
     *out_offset = ps3gl.vring.base_off + seg_base + head;
     ps3gl.vring.head = (head + bytes + 15u) & ~15u;
     return ptr;
+}
+
+int ps3gl_cring_alloc(uint32_t bytes, uint64_t *out_ea, uint32_t *out_io_off)
+{
+    uint32_t head, segment, relative, offset;
+    uintptr_t io_begin, address;
+    uint8_t *ptr;
+
+    if (!bytes || !out_ea || !out_io_off || !ps3_rsx_io_base
+        || ps3_rsx_io_size < PS3GL_CRING_END)
+        return 0;
+    head = (ps3gl.vring.cring_head + 127u) & ~127u;
+    if (head > PS3GL_CRING_SEGMENT || bytes > PS3GL_CRING_SEGMENT - head)
+        return 0;
+    segment = (uint32_t)ps3gl.vring.cur_seg * PS3GL_CRING_SEGMENT;
+    relative = PS3GL_CRING_FIRST + segment + head;
+    if (relative < PS3GL_CRING_FIRST || relative > PS3GL_CRING_END
+        || bytes > PS3GL_CRING_END - relative || bytes > ps3_rsx_io_size - relative)
+        return 0;
+    ptr = (uint8_t *)ps3_rsx_io_base + relative;
+    io_begin = (uintptr_t)ps3_rsx_io_base;
+    address = (uintptr_t)ptr;
+    if (address < io_begin || address - io_begin != relative
+        || bytes > ps3_rsx_io_size - (size_t)(address - io_begin)
+        || rsxAddressToOffset(ptr, &offset) != 0 || bytes > UINT32_MAX - offset)
+        return 0;
+    *out_ea = (uint64_t)address;
+    *out_io_off = offset;
+    ps3gl.vring.cring_head = head + bytes;
+    return 1;
 }
 
 ps3gl_vertex_t *ps3gl_vring_alloc(int count, uint32_t *out_offset)

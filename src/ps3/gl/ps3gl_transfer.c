@@ -65,7 +65,7 @@ static uint32_t rt_row(GLint gl_row)
 
 /* librsx's rsxSetTransferData copies one line when a pitch differs from the line length,
  * so pitched multi-line copies use the split calls. */
-static void transfer_lines(gcmContextData *ctx, uint8_t mode, uint32_t dst, uint32_t dst_pitch,
+void ps3gl_transfer_lines(gcmContextData *ctx, uint8_t mode, uint32_t dst, uint32_t dst_pitch,
                            uint32_t src, uint32_t src_pitch, uint32_t line_bytes, uint32_t lines)
 {
     while (lines > 0) {
@@ -89,8 +89,11 @@ void ps3gl_copy_color_rows(ps3gl_texture_t *t, GLint xoff, GLint yoff,
     uint32_t tpitch, src_base;
 
     if (!ctx || !s_rt_valid || !t || !t->data || w <= 0 || h <= 0) return;
-    if (xoff <= 0 && yoff <= 0 && xoff + w >= (GLint)t->width && yoff + h >= (GLint)t->height)
+    ps3gl_atlas_evict(t);
+    if (xoff <= 0 && yoff <= 0 && xoff + w >= (GLint)t->width && yoff + h >= (GLint)t->height) {
         t->flipped = 1;
+        ps3gl_flip_gen++;
+    }
     if (x < 0)    { xoff -= x; w += x; x = 0; }
     if (xoff < 0) { x -= xoff; w += xoff; xoff = 0; }
     if (x + w > (GLint)s_rt_width) w = (GLint)s_rt_width - x;
@@ -109,7 +112,7 @@ void ps3gl_copy_color_rows(ps3gl_texture_t *t, GLint xoff, GLint yoff,
     rsxSetWaitForIdle(ctx);
     if (t->flipped) {
         /* Texel row th-1-L holds GL row L, so both walks run top-down in step. */
-        transfer_lines(ctx, GCM_TRANSFER_LOCAL_TO_LOCAL,
+        ps3gl_transfer_lines(ctx, GCM_TRANSFER_LOCAL_TO_LOCAL,
                        t->offset + ((uint32_t)t->height - (uint32_t)(yoff + h)) * tpitch + (uint32_t)xoff * 4u, tpitch,
                        src_base + rt_row(y + h - 1) * s_rt_pitch, s_rt_pitch,
                        (uint32_t)w * 4u, (uint32_t)h);

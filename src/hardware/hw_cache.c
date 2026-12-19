@@ -711,6 +711,49 @@ void HWR_GetFlat(lumpnum_t flatlumpnum, boolean noencoremap)
 	Z_ChangeTag(grmip->grInfo.data, PU_HWRCACHE_UNLOCKED);
 }
 
+#ifdef _PS3
+// Upper limit for the lumps that stay in RAM for the level.
+#define PS3_KEPTLUMPS_MAX (24u * 1024u * 1024u)
+
+size_t ps3_colorpatchbytes;
+static boolean ps3_keeplumps;
+static size_t ps3_keptbytes;
+
+static boolean PS3_LumpIsCached(const GLPatch_t *gpatch)
+{
+	return wadfiles[gpatch->wadnum]->lumpcache[gpatch->lumpnum] != NULL;
+}
+
+// While on, picture lumps stay in RAM until the next level: a new colour of one then needs no disk read.
+void HWR_KeepPatchLumps(boolean keep)
+{
+	ps3_keeplumps = keep;
+	if (keep)
+		ps3_keptbytes = 0;
+}
+
+size_t HWR_KeptPatchLumpBytes(void)
+{
+	return ps3_keptbytes;
+}
+
+// kept: the lump was in RAM before the caller asked for it.
+void HWR_ReleasePatchLump(void *patch, size_t size, boolean kept)
+{
+	if (!patch)
+		return;
+	if (!kept && ps3_keeplumps && ps3_keptbytes < PS3_KEPTLUMPS_MAX)
+	{
+		ps3_keptbytes += size;
+		kept = true;
+	}
+	if (kept)
+		Z_ChangeTag(patch, PU_LEVEL);
+	else
+		Z_Free(patch);
+}
+#endif
+
 //
 // HWR_LoadMappedPatch(): replace the skin color of the sprite in cache
 //                          : load it first in doom cache if not already
@@ -719,6 +762,9 @@ static void HWR_LoadMappedPatch(GLMipmap_t *grmip, GLPatch_t *gpatch)
 {
 	if (!grmip->downloaded && !grmip->grInfo.data)
 	{
+#ifdef _PS3
+		const boolean kept = PS3_LumpIsCached(gpatch);
+#endif
 		patch_t *patch = W_CacheLumpNumPwad(gpatch->wadnum, gpatch->lumpnum, PU_STATIC);
 #ifdef _PS3
 		PS3_Perf_Begin(PS3_PERF_PATCHGEN);
@@ -727,9 +773,11 @@ static void HWR_LoadMappedPatch(GLMipmap_t *grmip, GLPatch_t *gpatch)
 #ifdef _PS3
 		PS3_Perf_End(PS3_PERF_PATCHGEN);
 		PS3_Perf_Count(PS3_PERF_CNT_PATCHGEN, 1);
-#endif
-
+		ps3_colorpatchbytes += (size_t)grmip->width * grmip->height * 4;
+		HWR_ReleasePatchLump(patch, W_LumpLengthPwad(gpatch->wadnum, gpatch->lumpnum), kept);
+#else
 		Z_Free(patch);
+#endif
 	}
 
 	HWD.pfnSetTexture(grmip);
@@ -746,6 +794,9 @@ void HWR_GetPatch(GLPatch_t *gpatch)
 	// is it in hardware cache
 	if (!gpatch->mipmap->downloaded && !gpatch->mipmap->grInfo.data)
 	{
+#ifdef _PS3
+		const boolean kept = PS3_LumpIsCached(gpatch);
+#endif
 		// load the software patch, PU_STATIC or the Z_Malloc for hardware patch will
 		// flush the software patch before the conversion! oh yeah I suffered
 		patch_t *patch = W_CacheLumpNumPwad(gpatch->wadnum, gpatch->lumpnum, PU_STATIC);
@@ -760,7 +811,11 @@ void HWR_GetPatch(GLPatch_t *gpatch)
 
 		// this is inefficient.. but the hardware patch in heap is purgeable so it should
 		// not fragment memory, and besides the REAL cache here is the hardware memory
+#ifdef _PS3
+		HWR_ReleasePatchLump(patch, W_LumpLengthPwad(gpatch->wadnum, gpatch->lumpnum), kept);
+#else
 		Z_Free(patch);
+#endif
 	}
 
 	HWD.pfnSetTexture(gpatch->mipmap);
@@ -841,6 +896,38 @@ GLPatch_t *HWR_GetCachedGLPatch(lumpnum_t lumpnum)
 {
 	return HWR_GetCachedGLPatchPwad(WADFILENUM(lumpnum),LUMPNUM(lumpnum));
 }
+
+#ifdef _PS3
+static size_t ps3_patchesloaded;
+
+static void PS3_UploadPatch(INT32 lumpnum, void *value)
+{
+	GLPatch_t *gpatch = value;
+
+	(void)lumpnum;
+	// Full-screen menu pictures are not worth the memory here.
+	if (!gpatch->mipmap->width || W_LumpLengthPwad(gpatch->wadnum, gpatch->lumpnum) > 65536)
+		return;
+	if (!PS3_LumpIsCached(gpatch))
+		HWR_ReleasePatchLump(W_CacheLumpNumPwad(gpatch->wadnum, gpatch->lumpnum, PU_STATIC),
+			W_LumpLengthPwad(gpatch->wadnum, gpatch->lumpnum), false);
+	if (gpatch->mipmap->downloaded || gpatch->mipmap->grInfo.data)
+		return;
+	HWR_GetPatch(gpatch);
+	ps3_patchesloaded++;
+}
+
+// HUD and font patches get only a header at startup, so their first draw would read the disk.
+size_t HWR_PrecacheLoadedPatches(void)
+{
+	UINT16 i;
+
+	ps3_patchesloaded = 0;
+	for (i = 0; i < numwadfiles; i++)
+		M_AATreeIterate(wadfiles[i]->hwrcache, PS3_UploadPatch);
+	return ps3_patchesloaded;
+}
+#endif
 
 // Need to do this because they aren't powers of 2
 static void HWR_DrawFadeMaskInCache(GLMipmap_t *mipmap, INT32 pblockwidth, INT32 pblockheight,

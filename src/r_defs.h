@@ -338,6 +338,11 @@ typedef struct sector_s
 	lightlist_t *lightlist;
 	INT32 numlights;
 	boolean moved;
+#ifdef _PS3
+	UINT64 ps3lightsig; // hash of what lightlist was made from (HWR_Subsector); 0: none
+	UINT32 ps3lightview; // the view ps3lightsig was last checked in
+	UINT32 ps3precipstamp; // precipfloorstamp of the last floor move; 0: none
+#endif
 
 	// per-sector colormaps!
 	extracolormap_t *extra_colormap;

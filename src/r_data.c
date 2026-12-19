@@ -27,6 +27,12 @@
 
 #if defined(_PS3) && defined(HWRENDER)
 #include "hardware/hw_glob.h" // HWR_GetTexture/HWR_GetFlat/HWR_GetPatch in R_PrecacheLevel
+#include "i_system.h" // I_GetPreciseTime for the precache timing
+#include "doomstat.h" // curWeather
+#include "st_stuff.h" // facerankprefix
+#include "k_kart.h" // K_PrecacheColoredHUD
+#include "hardware/hw_md2.h"
+#include "ps3/ps3_mem.h"
 #endif
 
 #if defined (_WIN32) || defined (_WIN32_WCE)
@@ -1603,6 +1609,158 @@ INT32 R_TextureNumForName(const char *name)
 	return i;
 }
 
+#if defined(_PS3) && defined(HWRENDER)
+// Types kart code spawns mid-race; their first draw would read the lump from disk.
+static const mobjtype_t ps3_racetypes[] = {
+	MT_AIZDRIFTSTRAT, MT_BALLHOG, MT_BANANA, MT_BANANA_SHIELD, MT_BATTLEBUMPER, MT_BATTLEPOINT,
+	MT_BOOMEXPLODE, MT_BOOMPARTICLE, MT_BOOSTFLAME, MT_BRAKEDRIFT, MT_BUMP, MT_DEZLASER,
+	MT_DRIFTDUST, MT_DRIFTSPARK, MT_EGGMANITEM, MT_EGGMANITEM_SHIELD, MT_EXPLODE, MT_FALLINGROCK,
+	MT_FASTDUST, MT_FASTLINE, MT_FIREDITEM, MT_FLOATINGITEM, MT_INSTASHIELDA, MT_INSTASHIELDB,
+	MT_INVULNFLASH, MT_JAWZ, MT_JAWZ_DUD, MT_JAWZ_SHIELD, MT_KARMAHITBOX, MT_ORBINAUT,
+	MT_ORBINAUT_SHIELD, MT_PLAYERRETICULE, MT_RANDOMITEM, MT_ROCKETSNEAKER, MT_SINK, MT_SINK_SHIELD,
+	MT_SMOKE, MT_SMOLDERING, MT_SNEAKERTRAIL, MT_SPARKLETRAIL, MT_SPB, MT_SPBEXPLOSION,
+	MT_SSMINE, MT_SSMINE_SHIELD, MT_THOK, MT_THUNDERSHIELD, MT_WIPEOUTTRAIL,
+	MT_PLAYERARROW, MT_OVERLAY, MT_SIGN, MT_KARMAFIREWORK, MT_FZEROBOOM,
+	MT_BALLHOGBOOM, MT_BOOSTSMOKE, MT_ITEMCLASH, MT_KARMAWHEEL, MT_PLAYERWANTED, MT_SHADOW,
+	MT_SIGNSPARKLE, MT_SPLISH, MT_SMALLBUBBLE, MT_MEDIUMBUBBLE, MT_EXTRALARGEBUBBLE, MT_PARTICLE
+};
+
+// Types that take the colour of the racer who uses them.
+static const mobjtype_t ps3_racercolortypes[] = {
+	MT_ORBINAUT, MT_ORBINAUT_SHIELD, MT_SSMINE, MT_SSMINE_SHIELD, MT_PLAYERRETICULE,
+	MT_BOOMEXPLODE, MT_BOOMPARTICLE
+};
+
+// States that code sets by hand, outside the chains of the types above.
+static const statenum_t ps3_racestates[] = {
+	S_LZIO11, S_LZIO21, S_KLIT1, S_KSPARK1, S_SIGN1, S_SIGN_END, S_FZEROBOOM1, S_FZEROSMOKE1, S_PLAYERARROW_NUMBER,
+	S_QUICKBOOM1
+};
+
+// Model geometry is never purged, so item models stop loading when the budget gets this low.
+#define PS3_MODEL_MARGIN (24u * 1024u * 1024u)
+
+// VRAM limit for coloured copies of sprites; a colour past it is made from RAM when first drawn.
+#define PS3_COLORPATCH_MAX (16u * 1024u * 1024u)
+
+static void PS3_MarkStateSprites(statenum_t st, UINT8 *seen, char *spritepresent)
+{
+	while (st > S_NULL && st < NUMSTATES && !seen[st])
+	{
+		seen[st] = 1;
+		if ((size_t)states[st].sprite < numsprites)
+			spritepresent[states[st].sprite] = 1;
+		st = states[st].nextstate;
+	}
+}
+
+static size_t PS3_GLPrecacheFrames(const spritedef_t *def, size_t firstframe, size_t endframe, const UINT8 *colormap)
+{
+	size_t j, k, m, n = 0;
+	boolean dup;
+
+	for (j = firstframe; j < endframe && j < def->numframes; j++)
+	{
+		const spriteframe_t *sf = &def->spriteframes[j];
+		for (k = 0; k < 8; k++)
+		{
+			// Rotations often share one lump; upload it once per frame.
+			dup = (sf->lumppat[k] == LUMPERROR);
+			for (m = 0; m < k && !dup; m++)
+				if (sf->lumppat[m] == sf->lumppat[k])
+					dup = true;
+			if (dup)
+				continue;
+
+			HWR_GetMappedPatch((GLPatch_t *)W_CachePatchNum(sf->lumppat[k], PU_CACHE), colormap);
+			n++;
+		}
+	}
+	return n;
+}
+
+static size_t PS3_GLPrecacheSpriteDef(const spritedef_t *def, const UINT8 *colormap)
+{
+	return PS3_GLPrecacheFrames(def, 0, def->numframes, colormap);
+}
+
+static void PS3_MarkMobjSprites(const mobj_t *mo, UINT8 *seen, char *spritepresent)
+{
+	if ((size_t)mo->sprite < numsprites)
+		spritepresent[mo->sprite] = 1;
+	if (mo->type < NUMMOBJTYPES)
+	{
+		const mobjinfo_t *info = &mobjinfo[mo->type];
+		PS3_MarkStateSprites(info->spawnstate, seen, spritepresent);
+		PS3_MarkStateSprites(info->seestate, seen, spritepresent);
+		PS3_MarkStateSprites(info->painstate, seen, spritepresent);
+		PS3_MarkStateSprites(info->deathstate, seen, spritepresent);
+		PS3_MarkStateSprites(info->xdeathstate, seen, spritepresent);
+	}
+}
+
+// A model without a picture of its own is drawn with the pictures of its sprite (HWR_DrawMD2).
+static boolean PS3_ModelHasPicture(const md2_t *md2)
+{
+	const GLPatch_t *gpatch = md2->grpatch;
+	return md2->model && gpatch && gpatch->mipmap->grInfo.format;
+}
+
+// Uploads the frames of a state chain in one colour: of its sprites, or of its loaded models.
+static size_t PS3_GLPrecacheChain(statenum_t first, INT32 skinnum, UINT8 color, boolean models)
+{
+	const UINT8 *colormap = R_GetTranslationColormap(skinnum, color, GTC_CACHE);
+	statenum_t st = first;
+	size_t n = 0;
+	INT32 steps;
+
+	for (steps = 0; steps < 32 && st > S_NULL && st < NUMSTATES; steps++)
+	{
+		const state_t *state = &states[st];
+
+		if (ps3_colorpatchbytes >= PS3_COLORPATCH_MAX)
+			break;
+		if (state->sprite != SPR_NULL && (size_t)state->sprite < numsprites)
+		{
+			md2_t *md2 = HWR_ModelForPrecache(state->sprite, -1);
+
+			if (!md2 && !models)
+			{
+				const size_t frame = state->frame & FF_FRAMEMASK;
+				const size_t count = ((state->frame & FF_ANIMATE) && state->var1 > 0) ? (size_t)state->var1 + 1 : 1;
+				n += PS3_GLPrecacheFrames(&sprites[state->sprite], frame, frame + count, colormap);
+			}
+			else if (md2 && models && PS3_ModelHasPicture(md2) && HWR_PrecacheModel(md2, TC_DEFAULT, colormap, color))
+				n++;
+		}
+		st = state->nextstate;
+		if (st == first)
+			break;
+	}
+	return n;
+}
+
+// Objects that the map places in a colour, such as the audience.
+static size_t PS3_GLPrecacheMobjColor(const mobj_t *mo)
+{
+	const INT32 skinnum = mo->colorized ? TC_RAINBOW : TC_DEFAULT;
+	size_t n;
+
+	if (!mo->color || mo->color >= MAXTRANSLATIONS || (mo->skin && mo->sprite == SPR_PLAY))
+		return 0;
+	if (mo->type != MT_RANDOMAUDIENCE)
+		return PS3_GLPrecacheChain((statenum_t)(mo->state - states), skinnum, mo->color, false);
+
+	n = PS3_GLPrecacheChain(S_AUDIENCE_CHAO_CHEER1, skinnum, mo->color, false);
+	if (mo->colorized) // fans react when their racer finishes
+	{
+		n += PS3_GLPrecacheChain(S_AUDIENCE_CHAO_WIN1, skinnum, mo->color, false);
+		n += PS3_GLPrecacheChain(S_AUDIENCE_CHAO_LOSE, skinnum, mo->color, false);
+	}
+	return n;
+}
+#endif
+
 //
 // R_PrecacheLevel
 //
@@ -1624,9 +1782,16 @@ void R_PrecacheLevel(void)
 	// Software precache only fills software caches; upload GL data now so first draws don't stall mid-race.
 	if (rendermode == render_opengl)
 	{
-		size_t m, gltextures = 0, glflats = 0, glsprites = 0;
-		boolean dup;
-		GLPatch_t *gpatch;
+		size_t gltextures = 0, glflats = 0, glsprites = 0, glskins = 0;
+		const UINT8 *skinmaps[32];
+		const void *skindone[32];
+		UINT8 skincolor[32];
+		boolean skinrainbow[32];
+		size_t nskins = 0, glhud, glmodels = 0, glmodelsleft = 0, glcolors = 0;
+		UINT8 *seen;
+		precise_t starttime = I_GetPreciseTime();
+
+		HWR_KeepPatchLumps(true);
 
 		texturepresent = calloc(numtextures, sizeof (*texturepresent));
 		if (texturepresent == NULL) I_Error("%s: Out of memory looking up textures", "R_PrecacheLevel");
@@ -1672,40 +1837,164 @@ void R_PrecacheLevel(void)
 		spritepresent = calloc(numsprites, sizeof (*spritepresent));
 		if (spritepresent == NULL) I_Error("%s: Out of memory looking up sprites", "R_PrecacheLevel");
 
+		seen = calloc(NUMSTATES, sizeof (*seen));
+		if (seen == NULL) I_Error("%s: Out of memory looking up states", "R_PrecacheLevel");
+
 		for (th = thinkercap.next; th != &thinkercap; th = th->next)
-			if (th->function.acp1 == (actionf_p1)P_MobjThinker)
-				spritepresent[((mobj_t *)th)->sprite] = 1;
+		{
+			mobj_t *mo;
+			const UINT8 *colormap;
+
+			if (th->function.acp1 != (actionf_p1)P_MobjThinker)
+				continue;
+			mo = (mobj_t *)th;
+			PS3_MarkMobjSprites(mo, seen, spritepresent);
+
+			// Players and ghosts draw their skin's frames with the skin colormap (HWR_ProjectSprite).
+			if (!mo->skin)
+				continue;
+			if (!mo->color)
+				colormap = colormaps;
+			else if (mo->colorized)
+				colormap = R_GetTranslationColormap(TC_RAINBOW, mo->color, GTC_CACHE);
+			else
+				colormap = R_GetTranslationColormap((INT32)((skin_t *)mo->skin - skins), mo->color, GTC_CACHE);
+			for (j = 0; j < nskins; j++)
+				if (skindone[j] == mo->skin && skinmaps[j] == colormap)
+					break;
+			if (j < nskins || nskins >= sizeof (skindone) / sizeof (skindone[0]))
+				continue;
+			skindone[nskins] = mo->skin;
+			skincolor[nskins] = mo->color;
+			skinrainbow[nskins] = mo->colorized;
+			skinmaps[nskins++] = colormap;
+			if (HWR_ModelForPrecache(SPR_PLAY, (INT32)((skin_t *)mo->skin - skins)))
+			{
+				// Only the finish sign still uses this skin's sprites.
+				const size_t sign = states[S_PLAY_SIGN].frame & FF_FRAMEMASK;
+				glskins += PS3_GLPrecacheFrames(&((skin_t *)mo->skin)->spritedef, sign, sign + 1, colormap);
+			}
+			else
+				glskins += PS3_GLPrecacheSpriteDef(&((skin_t *)mo->skin)->spritedef, colormap);
+		}
+
+		// MF_NOTHINK scenery is not in the thinker list.
+		for (i = 0; i < numsectors; i++)
+		{
+			const mobj_t *mo;
+			for (mo = sectors[i].thinglist; mo; mo = mo->snext)
+				PS3_MarkMobjSprites(mo, seen, spritepresent);
+		}
+
+		for (i = 0; i < sizeof (ps3_racetypes) / sizeof (ps3_racetypes[0]); i++)
+		{
+			const mobjinfo_t *info = &mobjinfo[ps3_racetypes[i]];
+			PS3_MarkStateSprites(info->spawnstate, seen, spritepresent);
+			PS3_MarkStateSprites(info->seestate, seen, spritepresent);
+			PS3_MarkStateSprites(info->painstate, seen, spritepresent);
+			PS3_MarkStateSprites(info->meleestate, seen, spritepresent);
+			PS3_MarkStateSprites(info->missilestate, seen, spritepresent);
+			PS3_MarkStateSprites(info->deathstate, seen, spritepresent);
+			PS3_MarkStateSprites(info->xdeathstate, seen, spritepresent);
+			PS3_MarkStateSprites(info->raisestate, seen, spritepresent);
+		}
+		for (i = 0; i < sizeof (ps3_racestates) / sizeof (ps3_racestates[0]); i++)
+			PS3_MarkStateSprites(ps3_racestates[i], seen, spritepresent);
+		if (curWeather != PRECIP_NONE)
+		{
+			PS3_MarkStateSprites(curWeather == PRECIP_SNOW ? S_SNOW1 : S_RAIN1, seen, spritepresent);
+			PS3_MarkStateSprites(S_SPLASH1, seen, spritepresent);
+		}
+		free(seen);
 
 		for (i = 0; i < numsprites; i++)
+			if (spritepresent[i] && !HWR_ModelForPrecache((INT32)i, -1))
+				glsprites += PS3_GLPrecacheSpriteDef(&sprites[i], colormaps);
+
+		// Drift sparks have their own picture per colour.
+		for (i = 0; i < 3; i++)
 		{
-			if (!spritepresent[i])
+			static const UINT8 sparks[] = {SKINCOLOR_SAPPHIRE, SKINCOLOR_KETCHUP, SKINCOLOR_RASPBERRY};
+			static const UINT8 brakes[] = {SKINCOLOR_SAPPHIRE, SKINCOLOR_KETCHUP, SKINCOLOR_SILVER};
+			glsprites += PS3_GLPrecacheSpriteDef(&sprites[states[mobjinfo[MT_DRIFTSPARK].spawnstate].sprite],
+				R_GetTranslationColormap(TC_DEFAULT, sparks[i], GTC_CACHE));
+			glsprites += PS3_GLPrecacheSpriteDef(&sprites[states[mobjinfo[MT_BRAKEDRIFT].spawnstate].sprite],
+				R_GetTranslationColormap(TC_DEFAULT, brakes[i], GTC_CACHE));
+		}
+
+		glhud = HWR_PrecacheLoadedPatches();
+		lump = W_CheckNumForName(va("%sR", G_BuildMapName(gamemap))); // minimap
+		if (lump != LUMPERROR)
+			HWR_GetPatch(W_CachePatchNum(lump, PU_HUDGFX));
+		for (i = 0; i < nskins; i++)
+		{
+			const size_t skin = (size_t)((const skin_t *)skindone[i] - skins);
+			if (facerankprefix[skin])
+				HWR_GetMappedPatch((GLPatch_t *)facerankprefix[skin], skinmaps[i]);
+			if (facemmapprefix[skin])
+				HWR_GetMappedPatch((GLPatch_t *)facemmapprefix[skin], skinmaps[i]);
+		}
+
+		ps3_colorpatchbytes = 0;
+		for (i = 0; i <= splitscreen; i++)
+			if (players[displayplayers[i]].skincolor)
+				K_PrecacheColoredHUD(players[displayplayers[i]].skincolor);
+		for (i = 0; i < MAXPLAYERS; i++)
+		{
+			if (!playeringame[i] || players[i].spectator || !players[i].skincolor)
 				continue;
+			for (j = 0; j < sizeof (ps3_racercolortypes) / sizeof (ps3_racercolortypes[0]); j++)
+				glcolors += PS3_GLPrecacheChain(mobjinfo[ps3_racercolortypes[j]].spawnstate, TC_DEFAULT,
+					players[i].skincolor, false);
+		}
+		for (i = 0; i < numsectors; i++)
+		{
+			const mobj_t *mo;
+			for (mo = sectors[i].thinglist; mo; mo = mo->snext)
+				glcolors += PS3_GLPrecacheMobjColor(mo);
+		}
 
-			for (j = 0; j < sprites[i].numframes; j++)
-			{
-				sf = &sprites[i].spriteframes[j];
-				for (k = 0; k < 8; k++)
-				{
-					// Rotations often share one lump; upload it once per frame.
-					dup = false;
-					for (m = 0; m < k; m++)
-						if (sf->lumppat[m] == sf->lumppat[k])
-							dup = true;
-					if (dup)
-						continue;
+		// The pictures are in VRAM now; drop the copies, so the models and the race have the room.
+		Z_FreeTags(PU_PURGELEVEL, PU_HWRCACHE_UNLOCKED);
 
-					gpatch = W_CachePatchNum(sf->lumppat[k], PU_CACHE);
-					HWR_GetPatch(gpatch);
-					glsprites++;
-				}
-			}
+		for (i = 0; i < nskins; i++)
+		{
+			const INT32 skin = (INT32)((const skin_t *)skindone[i] - skins);
+			md2_t *md2 = HWR_ModelForPrecache(SPR_PLAY, skin);
+			if (md2 && HWR_PrecacheModel(md2, skinrainbow[i] ? TC_RAINBOW : skin, skinmaps[i], skincolor[i]))
+				glmodels++;
+		}
+		for (i = 0; i < numsprites; i++)
+		{
+			md2_t *md2 = (spritepresent[i] && i != SPR_PLAY) ? HWR_ModelForPrecache((INT32)i, -1) : NULL;
+			if (!md2)
+				continue;
+			if (!md2->model && ps3_mem_get_available_bytes() < PS3_MODEL_MARGIN)
+				glmodelsleft++;
+			else if (HWR_PrecacheModel(md2, TC_DEFAULT, NULL, SKINCOLOR_NONE))
+				glmodels++;
+			if (md2->model && !PS3_ModelHasPicture(md2))
+				glsprites += PS3_GLPrecacheSpriteDef(&sprites[i], colormaps);
 		}
 		free(spritepresent);
 
-#ifdef PS3_DEBUG
-		CONS_Printf("R_PrecacheLevel: GL precached %s textures, %s flats, %s sprite patches\n",
-			sizeu1(gltextures), sizeu2(glflats), sizeu3(glsprites));
-#endif
+		for (i = 0; i < MAXPLAYERS; i++)
+		{
+			if (!playeringame[i] || players[i].spectator || !players[i].skincolor)
+				continue;
+			for (j = 0; j < sizeof (ps3_racercolortypes) / sizeof (ps3_racercolortypes[0]); j++)
+				glcolors += PS3_GLPrecacheChain(mobjinfo[ps3_racercolortypes[j]].spawnstate, TC_DEFAULT,
+					players[i].skincolor, true);
+		}
+		HWR_KeepPatchLumps(false);
+
+		CONS_Printf("R_PrecacheLevel: %s HUD patches, %s models (%s left out), %u MB free\n",
+			sizeu1(glhud), sizeu2(glmodels), sizeu3(glmodelsleft), (unsigned)(ps3_mem_get_available_bytes() >> 20));
+		CONS_Printf("R_PrecacheLevel: GL precached %s textures, %s flats, %s sprite patches, %s skin patches in %.0f ms\n",
+			sizeu1(gltextures), sizeu2(glflats), sizeu3(glsprites), sizeu4(glskins),
+			(double)(I_GetPreciseTime() - starttime) * 1000.0 / (double)I_GetPrecisePrecision());
+		CONS_Printf("R_PrecacheLevel: %s coloured frames (%u KB of VRAM), %u KB of pictures kept in RAM\n",
+			sizeu1(glcolors), (unsigned)(ps3_colorpatchbytes >> 10), (unsigned)(HWR_KeptPatchLumpBytes() >> 10));
 		return;
 	}
 #endif

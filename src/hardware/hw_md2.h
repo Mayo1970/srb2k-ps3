@@ -38,6 +38,11 @@ typedef struct
 extern md2_t md2_models[NUMSPRITES];
 extern md2_t md2_playermodels[MAXSKINS];
 
+#ifdef _PS3
+md2_t *HWR_ModelForPrecache(INT32 sprite, INT32 skin);
+boolean HWR_PrecacheModel(md2_t *md2, INT32 skinnum, const UINT8 *colormap, skincolors_t color);
+#endif
+
 void HWR_InitMD2(void);
 void HWR_DrawMD2(gr_vissprite_t *spr);
 void HWR_AddPlayerMD2(INT32 skin);

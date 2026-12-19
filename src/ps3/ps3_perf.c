@@ -4,6 +4,8 @@
 #include "../doomdef.h"
 #include "../command.h"
 #include "../console.h"
+#include "../doomstat.h"
+#include "../p_tick.h" // leveltime
 #include "ps3_perf.h"
 
 #define PERF_PERIOD_SECS 2.0
@@ -11,6 +13,9 @@
 extern uint32_t ps3gl_TakeMergedDraws(void); // returns merged draws since last call and resets
 
 int ps3_perf_on = 0;
+int ps3_perf_fine = 1;
+static int perf_period_fine = 1; // fine mode of the period being collected
+static unsigned int perf_period_index;
 
 // Debug and profile builds report over UDP from boot, so a hardware run needs no console input.
 #if defined(PS3_DEBUG) || defined(PS3_PROFILE)
@@ -18,6 +23,17 @@ consvar_t cv_ps3perf = {"ps3_perf", "On", 0, CV_OnOff, NULL, 0, NULL, NULL, 0, 0
 #else
 consvar_t cv_ps3perf = {"ps3_perf", "Off", 0, CV_OnOff, NULL, 0, NULL, NULL, 0, 0, NULL};
 #endif
+
+// Auto: per-object probes alternate on/off by period, so the report shows their own cost.
+static CV_PossibleValue_t ps3perffine_cons_t[] = {{0, "Off"}, {1, "On"}, {2, "Auto"}, {0, NULL}};
+consvar_t cv_ps3perffine = {"ps3_perffine", "Auto", 0, ps3perffine_cons_t, NULL, 0, NULL, NULL, 0, 0, NULL};
+
+static int PerfFineForPeriod(unsigned int index)
+{
+	if (cv_ps3perffine.value == 2)
+		return !(index & 1);
+	return cv_ps3perffine.value != 0;
+}
 
 static unsigned long long perf_freq; // timebase ticks per second, cached on first use
 static unsigned long long perf_start[PS3_PERF_COUNT];
@@ -48,6 +64,9 @@ static double perf_load_frame_max; // worst single-frame sum of the four load bu
 static unsigned long long perf_draws_max; // max DRAWS in one frame of the period
 static double perf_period_secs;
 static unsigned int perf_period_frames;
+
+static double perf_gpu_sum, perf_gpu_max; // ms
+static unsigned int perf_gpu_frames;
 
 static double PerfMs(unsigned long long ticks)
 {
@@ -81,6 +100,8 @@ static void PerfResetPeriod(void)
 	memset(perf_draws_sum, 0, sizeof perf_draws_sum);
 	memset(perf_calls_sum, 0, sizeof perf_calls_sum);
 	perf_merged_sum = 0;
+	perf_gpu_sum = perf_gpu_max = 0.0;
+	perf_gpu_frames = 0;
 	memset(gl_poly_sum, 0, sizeof gl_poly_sum);
 	memset(gl_tex_sum, 0, sizeof gl_tex_sum);
 	memset(gl_submit_sum, 0, sizeof gl_submit_sum);
@@ -92,10 +113,8 @@ static void PerfResetPeriod(void)
 	perf_period_frames = 0;
 }
 
-void PS3_Perf_Begin(int bucket)
+void PS3_Perf_BeginImpl(int bucket)
 {
-	if (!ps3_perf_on)
-		return;
 	perf_start[bucket] = __builtin_ppc_get_timebase();
 	perf_draw_start[bucket] = perf_cnt[PS3_PERF_CNT_DRAWS];
 	perf_calls[bucket]++;
@@ -105,10 +124,8 @@ void PS3_Perf_Begin(int bucket)
 }
 
 // Nested buckets (SHADOW inside DRAWSPR) each keep their own diff, so their draws overlap by design.
-void PS3_Perf_End(int bucket)
+void PS3_Perf_EndImpl(int bucket)
 {
-	if (!ps3_perf_on)
-		return;
 	gl_poly_in[bucket] += perf_acc[PS3_PERF_GLPOLY] - gl_snap[bucket][0];
 	gl_tex_in[bucket] += perf_acc[PS3_PERF_GLTEX] - gl_snap[bucket][1];
 	gl_submit_in[bucket] += perf_acc[PS3_PERF_GLSUBMIT] - gl_snap[bucket][2];
@@ -123,6 +140,34 @@ void PS3_Perf_Count(int counter, unsigned n)
 	perf_cnt[counter] += n;
 }
 
+void PS3_Perf_Gpu(unsigned long long ns)
+{
+	double ms = (double)ns / 1000000.0;
+
+	perf_gpu_sum += ms;
+	if (ms > perf_gpu_max)
+		perf_gpu_max = ms;
+	perf_gpu_frames++;
+}
+
+unsigned long long PS3_Perf_LoadStart(void)
+{
+	if (!ps3_perf_on || !perf_freq || gamestate != GS_LEVEL || !leveltime)
+		return 0;
+	return __builtin_ppc_get_timebase();
+}
+
+void PS3_Perf_LoadEnd(unsigned long long start, const char *kind, const char *name)
+{
+	double ms;
+
+	if (!start)
+		return;
+	ms = PerfMs(__builtin_ppc_get_timebase() - start);
+	if (ms >= 1.0)
+		CONS_Printf("slow load: %s %.32s %.1fms at tic %u\n", kind, name, ms, (unsigned int)leveltime);
+}
+
 void PS3_Perf_FrameEnd(void)
 {
 	unsigned long long now = __builtin_ppc_get_timebase();
@@ -134,6 +179,7 @@ void PS3_Perf_FrameEnd(void)
 	int i;
 
 	ps3_perf_on = cv_ps3perf.value;
+	ps3_perf_fine = perf_period_fine;
 	if (!ps3_perf_on)
 	{
 		perf_have_stamp = 0;
@@ -156,6 +202,8 @@ void PS3_Perf_FrameEnd(void)
 	if (!perf_have_stamp)
 	{
 		perf_have_stamp = 1;
+		perf_period_fine = PerfFineForPeriod(perf_period_index);
+		ps3_perf_fine = perf_period_fine;
 		(void)ps3gl_TakeMergedDraws();
 		perf_last_stamp = now;
 		memset(perf_acc, 0, sizeof perf_acc);
@@ -228,11 +276,14 @@ void PS3_Perf_FrameEnd(void)
 	if (draws_other < 0)
 		draws_other = 0;
 
-	CONS_Printf("PS3 %u fps  frame %.1f/%.1f  tic %.1f/%.1f  draw %.1f/%.1f\n",
+	CONS_Printf("PS3 %u fps  frame %.1f/%.1f  tic %.1f/%.1f  draw %.1f/%.1f  hud %.2f/%.2f (%u draws)  fine %s\n",
 		(unsigned int)(fps + 0.5),
 		perf_frame_sum / n, perf_frame_max,
 		perf_sum[PS3_PERF_TIC] / n, perf_max[PS3_PERF_TIC],
-		perf_sum[PS3_PERF_DRAW] / n, perf_max[PS3_PERF_DRAW]);
+		perf_sum[PS3_PERF_DRAW] / n, perf_max[PS3_PERF_DRAW],
+		perf_sum[PS3_PERF_HUD] / n, perf_max[PS3_PERF_HUD],
+		PerfAvgDraws(perf_draws_sum[PS3_PERF_HUD], n),
+		perf_period_fine ? "on" : "off");
 	CONS_Printf("bsp %.1f/%.1f  batch %.1f/%.1f  spr %.1f/%.1f  flip %.1f/%.1f  snd %.2f  lua %.2f  sleep %.1f\n",
 		perf_sum[PS3_PERF_BSP] / n, perf_max[PS3_PERF_BSP],
 		perf_sum[PS3_PERF_BATCH] / n, perf_max[PS3_PERF_BATCH],
@@ -296,9 +347,24 @@ void PS3_Perf_FrameEnd(void)
 			perf_sum[PS3_PERF_FOFLOOP] / n,
 			perf_sum[PS3_PERF_POLYOBJ] / n,
 			bsp_walk);
-	CONS_Printf("batch: total %.2f sort %.2f submit %.2f\n",
+	CONS_Printf("batch: total %.2f sort %.2f submit %.2f | spu wait %.2f jobs %u fb %u\n",
 		perf_sum[PS3_PERF_BATCH] / n, perf_sum[PS3_PERF_BATCHSORT] / n,
-		PerfMs(gl_submit_sum[PS3_PERF_BATCH]) / n);
+		PerfMs(gl_submit_sum[PS3_PERF_BATCH]) / n,
+		perf_sum[PS3_PERF_SPUWAIT] / n,
+		PerfAvgDraws(perf_cnt_sum[PS3_PERF_CNT_SPU_JOBS], n),
+		PerfAvgDraws(perf_cnt_sum[PS3_PERF_CNT_SPU_FALLBACKS], n));
+	CONS_Printf("gpu: %.1f/%.1f (%u frames) | drops %u | nodes %u (planes %u) changes: kind %u tex %u light %u\n",
+		perf_gpu_frames ? perf_gpu_sum / perf_gpu_frames : 0.0, perf_gpu_max, perf_gpu_frames,
+		PerfAvgDraws(perf_cnt_sum[PS3_PERF_CNT_DROPS], n),
+		PerfAvgDraws(perf_cnt_sum[PS3_PERF_CNT_NODES], n),
+		PerfAvgDraws(perf_cnt_sum[PS3_PERF_CNT_NODEPLANES], n),
+		PerfAvgDraws(perf_cnt_sum[PS3_PERF_CNT_NODEKIND], n),
+		PerfAvgDraws(perf_cnt_sum[PS3_PERF_CNT_NODETEX], n),
+		PerfAvgDraws(perf_cnt_sum[PS3_PERF_CNT_NODELIGHT], n));
 
 	PerfResetPeriod();
+	// The next period starts with the next frame, so the switch never splits a Begin/End pair.
+	perf_period_index++;
+	perf_period_fine = PerfFineForPeriod(perf_period_index);
+	ps3_perf_fine = perf_period_fine;
 }

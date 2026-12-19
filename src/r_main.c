@@ -747,17 +747,334 @@ void R_Init(void)
 	framecount = 0;
 }
 
+#ifdef _PS3
+// R_PointInSubsector speedup, from the Wii port: a 12-byte node copy (node_t is 52 bytes),
+// a grid that skips the top of the tree, and the last answers.
+typedef struct
+{
+	INT16 x, y, dx, dy;
+	UINT16 children[2];
+} ps3node_t;
+
+static ps3node_t *ps3_nodes = NULL; // PU_LEVEL; NULL: use nodes[]
+
+// The last answers: the game often asks for the same point twice in a row.
+#define PS3_POINTS 256
+static struct
+{
+	fixed_t x, y;
+	subsector_t *sub;
+} ps3_points[PS3_POINTS];
+
+// Map squares (power of two size). Each holds the subsector or the node where its points part ways.
+static UINT16 *ps3_grid = NULL; // PU_LEVEL; NULL: none
+static fixed_t ps3_grid_x, ps3_grid_y; // lowest x and y
+static INT32 ps3_grid_w, ps3_grid_h, ps3_grid_shift;
+
+static inline UINT32 R_PS3PointSlot(fixed_t x, fixed_t y)
+{
+	return (((UINT32)x * 0x9E3779B1u) ^ ((UINT32)y * 0x85EBCA6Bu)) >> 24;
+}
+
+static void R_PS3MakeGrid(void);
+
+// Called after the level's nodes are loaded. Without a copy the lookups use nodes[].
+void R_PS3MakeNodes(void)
+{
+	size_t i;
+
+	memset(ps3_points, 0, sizeof (ps3_points));
+	if (ps3_nodes)
+		Z_Free(ps3_nodes);
+	ps3_nodes = NULL;
+	if (ps3_grid)
+		Z_Free(ps3_grid);
+	ps3_grid = NULL;
+
+	for (i = 0; i < numnodes; i++)
+	{
+		const node_t *no = &nodes[i];
+
+		if ((no->x | no->y | no->dx | no->dy) & (FRACUNIT-1))
+			return;
+		if (no->x / FRACUNIT != (INT16)(no->x / FRACUNIT) || no->y / FRACUNIT != (INT16)(no->y / FRACUNIT)
+			|| no->dx / FRACUNIT != (INT16)(no->dx / FRACUNIT) || no->dy / FRACUNIT != (INT16)(no->dy / FRACUNIT))
+			return;
+	}
+	if (!numnodes)
+		return;
+
+	Z_Malloc(numnodes * sizeof (*ps3_nodes), PU_LEVEL, &ps3_nodes);
+	for (i = 0; i < numnodes; i++)
+	{
+		ps3_nodes[i].x = (INT16)(nodes[i].x / FRACUNIT);
+		ps3_nodes[i].y = (INT16)(nodes[i].y / FRACUNIT);
+		ps3_nodes[i].dx = (INT16)(nodes[i].dx / FRACUNIT);
+		ps3_nodes[i].dy = (INT16)(nodes[i].dy / FRACUNIT);
+		ps3_nodes[i].children[0] = nodes[i].children[0];
+		ps3_nodes[i].children[1] = nodes[i].children[1];
+	}
+	R_PS3MakeGrid();
+}
+
+// Called when the level's subsectors are freed.
+void R_PS3ForgetPoints(void)
+{
+	memset(ps3_points, 0, sizeof (ps3_points));
+}
+
+// R_PointOnSide on the copy; it must give the same side for every point.
+static inline INT32 R_PS3PointOnSide(fixed_t x, fixed_t y, const ps3node_t *node)
+{
+	const fixed_t nx = (fixed_t)node->x * FRACUNIT, ny = (fixed_t)node->y * FRACUNIT;
+	const fixed_t ndx = node->dx, ndy = node->dy;
+
+	if (!ndx)
+		return x <= nx ? ndy > 0 : ndy < 0;
+
+	if (!ndy)
+		return y <= ny ? ndx < 0 : ndx > 0;
+
+	x -= nx;
+	y -= ny;
+
+	if ((ndy ^ ndx ^ x ^ y) < 0)
+		return (ndy ^ x) < 0;
+	return FixedMul(y, ndx) >= FixedMul(ndy, x);
+}
+
+#define PS3_GRID_MOST 32768 // squares (64 KB)
+#define PS3_GRID_LEAST (FRACBITS+5) // smallest square: 32 map units
+#define PS3_GRID_MIXED 0xFFFF
+
+// The side R_PS3PointOnSide gives for the whole rectangle (relative to the node), or -1 if mixed.
+// x and y must each keep one sign in it.
+static INT32 R_PS3RectOnSideSigned(INT64 x0, INT64 y0, INT64 x1, INT64 y1, INT64 ndx, INT64 ndy)
+{
+	INT64 lo, hi, d;
+
+	if ((ndy < 0) ^ (ndx < 0) ^ (x0 < 0) ^ (y0 < 0))
+		return (ndy < 0) != (x0 < 0);
+
+	// FixedMul rounds down, so side 1 is sure from 0 up and side 0 only a whole FRACUNIT below.
+	// The extremes are at the corners.
+	lo = hi = y0*ndx - ndy*x0;
+	d = y0*ndx - ndy*x1; lo = min(lo, d); hi = max(hi, d);
+	d = y1*ndx - ndy*x0; lo = min(lo, d); hi = max(hi, d);
+	d = y1*ndx - ndy*x1; lo = min(lo, d); hi = max(hi, d);
+	if (lo >= 0)
+		return 1;
+	if (hi <= -((INT64)1 << FRACBITS))
+		return 0;
+	return -1;
+}
+
+// The same for any rectangle in map coordinates.
+static INT32 R_PS3RectOnSide(INT64 x0, INT64 y0, INT64 x1, INT64 y1, const ps3node_t *node)
+{
+	const INT64 nx = (INT64)node->x * FRACUNIT, ny = (INT64)node->y * FRACUNIT;
+	const INT64 ndx = node->dx, ndy = node->dy;
+	INT64 xs[2][2], ys[2][2];
+	INT32 nxs = 0, nys = 0, i, j, side = -2;
+
+	if (!ndx)
+	{
+		if (x1 <= nx)
+			return ndy > 0;
+		if (x0 > nx)
+			return ndy < 0;
+		return -1;
+	}
+	if (!ndy)
+	{
+		if (y1 <= ny)
+			return ndx < 0;
+		if (y0 > ny)
+			return ndx > 0;
+		return -1;
+	}
+
+	// No point may wrap around as a fixed_t.
+	x0 -= nx; x1 -= nx;
+	y0 -= ny; y1 -= ny;
+	if (x0 < INT32_MIN || x1 > INT32_MAX || y0 < INT32_MIN || y1 > INT32_MAX)
+		return -1;
+
+	if (x0 < 0)
+	{
+		xs[nxs][0] = x0; xs[nxs][1] = min(x1, -1); nxs++;
+	}
+	if (x1 >= 0)
+	{
+		xs[nxs][0] = max(x0, 0); xs[nxs][1] = x1; nxs++;
+	}
+	if (y0 < 0)
+	{
+		ys[nys][0] = y0; ys[nys][1] = min(y1, -1); nys++;
+	}
+	if (y1 >= 0)
+	{
+		ys[nys][0] = max(y0, 0); ys[nys][1] = y1; nys++;
+	}
+
+	for (i = 0; i < nxs; i++)
+		for (j = 0; j < nys; j++)
+		{
+			const INT32 s = R_PS3RectOnSideSigned(xs[i][0], ys[j][0], xs[i][1], ys[j][1], ndx, ndy);
+
+			if (s < 0 || (side != -2 && s != side))
+				return -1;
+			side = s;
+		}
+	return side;
+}
+
+// Fills squares cx0..cx1, cy0..cy1 from this node down.
+static void R_PS3GridFill(INT32 cx0, INT32 cy0, INT32 cx1, INT32 cy1, size_t nodenum)
+{
+	const INT64 side = (INT64)1 << ps3_grid_shift;
+
+	while (!(nodenum & NF_SUBSECTOR))
+	{
+		const INT32 s = R_PS3RectOnSide(ps3_grid_x + cx0*side, ps3_grid_y + cy0*side,
+			ps3_grid_x + (cx1 + 1)*side - 1, ps3_grid_y + (cy1 + 1)*side - 1, &ps3_nodes[nodenum]);
+
+		if (s < 0)
+			break;
+		nodenum = ps3_nodes[nodenum].children[s];
+	}
+
+	if (nodenum & NF_SUBSECTOR)
+	{
+		INT32 cx, cy;
+
+		for (cy = cy0; cy <= cy1; cy++)
+			for (cx = cx0; cx <= cx1; cx++)
+				ps3_grid[cy*ps3_grid_w + cx] = (UINT16)nodenum;
+		return;
+	}
+
+	if (cx1 == cx0 && cy1 == cy0)
+	{
+		ps3_grid[cy0*ps3_grid_w + cx0] = (UINT16)nodenum;
+		return;
+	}
+
+	if (cx1 - cx0 >= cy1 - cy0 && cx1 > cx0)
+	{
+		const INT32 half = cx0 + (cx1 - cx0)/2;
+
+		R_PS3GridFill(cx0, cy0, half, cy1, nodenum);
+		R_PS3GridFill(half + 1, cy0, cx1, cy1, nodenum);
+	}
+	else if (cy1 > cy0)
+	{
+		const INT32 half = cy0 + (cy1 - cy0)/2;
+
+		R_PS3GridFill(cx0, cy0, cx1, half, nodenum);
+		R_PS3GridFill(cx0, half + 1, cx1, cy1, nodenum);
+	}
+}
+
+static void R_PS3MakeGrid(void)
+{
+	const node_t *root = &nodes[numnodes - 1];
+	INT64 left, right, bottom, top;
+	INT32 shift;
+
+	if (ps3_grid)
+		Z_Free(ps3_grid);
+	ps3_grid = NULL;
+	if (!ps3_nodes || numsubsectors >= (PS3_GRID_MIXED & ~NF_SUBSECTOR) || numnodes >= NF_SUBSECTOR)
+		return;
+
+	left = min(root->bbox[0][BOXLEFT], root->bbox[1][BOXLEFT]);
+	right = max(root->bbox[0][BOXRIGHT], root->bbox[1][BOXRIGHT]);
+	bottom = min(root->bbox[0][BOXBOTTOM], root->bbox[1][BOXBOTTOM]);
+	top = max(root->bbox[0][BOXTOP], root->bbox[1][BOXTOP]);
+	if (right < left || top < bottom)
+		return;
+
+	for (shift = PS3_GRID_LEAST; shift < 31; shift++)
+	{
+		const INT64 w = ((right - left) >> shift) + 1, h = ((top - bottom) >> shift) + 1;
+
+		if (w*h <= PS3_GRID_MOST)
+		{
+			ps3_grid_w = (INT32)w;
+			ps3_grid_h = (INT32)h;
+			break;
+		}
+	}
+	if (shift >= 31)
+		return;
+	ps3_grid_shift = shift;
+	ps3_grid_x = (fixed_t)left;
+	ps3_grid_y = (fixed_t)bottom;
+
+	Z_Malloc((size_t)ps3_grid_w*ps3_grid_h*sizeof (*ps3_grid), PU_LEVEL, &ps3_grid);
+	memset(ps3_grid, 0xff, (size_t)ps3_grid_w*ps3_grid_h*sizeof (*ps3_grid));
+	R_PS3GridFill(0, 0, ps3_grid_w - 1, ps3_grid_h - 1, numnodes - 1);
+}
+#endif
+
 //
 // R_PointInSubsector
 //
 subsector_t *R_PointInSubsector(fixed_t x, fixed_t y)
 {
 	size_t nodenum = numnodes-1;
+#ifdef _PS3
+	const UINT32 slot = R_PS3PointSlot(x, y);
+	subsector_t *sub;
+
+	if (ps3_points[slot].sub && ps3_points[slot].x == x && ps3_points[slot].y == y)
+		return ps3_points[slot].sub;
+
+	if (ps3_grid)
+	{
+		const INT64 gx = ((INT64)x - ps3_grid_x) >> ps3_grid_shift, gy = ((INT64)y - ps3_grid_y) >> ps3_grid_shift;
+
+		if (gx >= 0 && gx < ps3_grid_w && gy >= 0 && gy < ps3_grid_h)
+		{
+			const UINT16 in = ps3_grid[(INT32)gy*ps3_grid_w + (INT32)gx];
+
+			if (in != PS3_GRID_MIXED)
+			{
+				if (in & NF_SUBSECTOR)
+				{
+					sub = &subsectors[in & ~NF_SUBSECTOR];
+					goto kept;
+				}
+				nodenum = in;
+			}
+		}
+	}
+
+	if (ps3_nodes)
+	{
+		while (!(nodenum & NF_SUBSECTOR))
+			nodenum = ps3_nodes[nodenum].children[R_PS3PointOnSide(x, y, ps3_nodes+nodenum)];
+	}
+	else
+	{
+		while (!(nodenum & NF_SUBSECTOR))
+			nodenum = nodes[nodenum].children[R_PointOnSide(x, y, nodes+nodenum)];
+	}
+
+	sub = &subsectors[nodenum & ~NF_SUBSECTOR];
+kept:
+	ps3_points[slot].x = x;
+	ps3_points[slot].y = y;
+	ps3_points[slot].sub = sub;
+	return sub;
+#else
 
 	while (!(nodenum & NF_SUBSECTOR))
 		nodenum = nodes[nodenum].children[R_PointOnSide(x, y, nodes+nodenum)];
 
 	return &subsectors[nodenum & ~NF_SUBSECTOR];
+#endif
 }
 
 //

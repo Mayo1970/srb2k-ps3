@@ -2681,6 +2681,13 @@ static void P_NetUnArchiveThinkers(void)
 			Z_Free(currentthinker);
 		}
 	}
+#ifdef _PS3
+	for (currentthinker = precipcap.next; currentthinker != &precipcap; currentthinker = next)
+	{
+		next = currentthinker->next;
+		P_RemoveSavegameMobj((mobj_t *)currentthinker);
+	}
+#endif
 
 	// we don't want the removed mobjs to come back
 	iquetail = iquehead = 0;

@@ -22,6 +22,9 @@
 
 /* Vertex + index ring in RSX memory; one 8 MB half per frame (~230k vertices) covers 4-player splitscreen. */
 #define PS3GL_VRING_SIZE        (16 * 1024 * 1024)
+#define PS3GL_CRING_FIRST       (2u * 1024u * 1024u)
+#define PS3GL_CRING_SEGMENT     (2u * 1024u * 1024u)
+#define PS3GL_CRING_END         (6u * 1024u * 1024u)
 
 /* Identity ARGB remap. Fallback for varying PSL1GHT macro definitions. */
 #define PS3GL_TEX_REMAP_IDENTITY  0x00AAE4
@@ -112,6 +115,8 @@ typedef struct {
     uint8_t         flipped;    /* rows stored top-down by a colour buffer copy; draws sample t' = 1 - t */
     gcmTexture      gcm_tex;
     int             dirty;
+    uint8_t         atlas_page; /* 2D atlas page + 1 holding a copy, 0 = none */
+    uint16_t        atlas_x, atlas_y; /* padded slot origin in the page */
 } ps3gl_texture_t;
 
 /* TMU state */
@@ -167,6 +172,7 @@ typedef struct {
     uint32_t    base_off;
     uint32_t    seg_capacity;  /* bytes per segment */
     uint32_t    head;          /* offset within the current segment */
+    uint32_t    cring_head;
     int         cur_seg;       /* 0 or 1 */
     volatile uint32_t *fence_label[PS3GL_VRING_SEGMENTS]; /* GCM label addr; RSX writes here when pipeline drains */
     uint32_t    fence_val[PS3GL_VRING_SEGMENTS];           /* last value written to each label */
@@ -319,11 +325,27 @@ void ps3gl_bind_program_fp(void);
 /* Vertex ring buffer */
 ps3gl_vertex_t *ps3gl_vring_alloc(int count, uint32_t *out_offset);
 void *ps3gl_vring_alloc_bytes(uint32_t bytes, uint32_t align, uint32_t *out_offset);
+int ps3gl_cring_alloc(uint32_t bytes, uint64_t *out_ea, uint32_t *out_io_off);
 uint32_t ps3gl_gl_to_gcm_prim(GLenum mode);
 
 /* Texture helpers */
 ps3gl_texture_t *ps3gl_texture_find(GLuint name);
+uint32_t ps3gl_BatchInitialColor(void);
+uint32_t ps3gl_BatchTextureFlip(GLuint name);
 ps3gl_texture_t *ps3gl_texture_alloc(GLuint name);
+extern uint32_t ps3gl_flip_gen; /* bumped whenever any texture's flipped flag may change */
+
+/* 2D atlas: small textures drawn with SetTransform(NULL) share one RSX texture, so HUD fans merge */
+extern int ps3gl_mode2d;
+extern int ps3gl_atlas_on;
+extern ps3gl_texture_t *ps3gl_tex0_override; /* sampled on TMU 0 instead of the bound texture */
+void ps3gl_Set2DMode(int on);
+int ps3gl_atlas_slot(ps3gl_texture_t *t, float *au, float *av, float *su, float *sv);
+void ps3gl_atlas_evict(ps3gl_texture_t *t);
+ps3gl_texture_t *ps3gl_atlas_page_texture(int page);
+int ps3gl_pending_atlas_page(void);
+void ps3gl_transfer_lines(gcmContextData *ctx, uint8_t mode, uint32_t dst, uint32_t dst_pitch,
+                          uint32_t src, uint32_t src_pitch, uint32_t line_bytes, uint32_t lines);
 
 /* Shader helpers */
 int ps3gl_shader_key(void);
@@ -431,6 +453,7 @@ void ps3gl_DrawArrays(GLenum mode, GLint first, GLsizei count);
 void ps3gl_DrawFans(const float *xyzst, uint32_t stride_bytes,
                     const uint32_t *fan_first, const uint32_t *fan_count,
                     uint32_t num_fans, uint32_t total_verts);
+int ps3gl_DrawPrebuilt24(uint32_t vb_io_off, uint32_t ib_io_off, uint32_t index_count);
 /* Submits the merged fan batch; a no-op when empty. */
 void ps3gl_flush_pending(void);
 /* Returns the number of fan draws merged since the last call, then resets it. */

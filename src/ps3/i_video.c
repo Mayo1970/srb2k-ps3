@@ -28,6 +28,7 @@
 #include "../hardware/hw_drv.h"
 #include "../hardware/hw_main.h"
 #include "ps3_ogl.h"
+#include "ps3_spubatch.h"
 #endif
 
 static void Impl_SetVsync(void);
@@ -36,6 +37,16 @@ rendermode_t rendermode = render_soft;
 boolean highcolor = false;
 boolean allow_fullscreen = false;
 consvar_t cv_vidwait = {"vid_wait", "On", CV_SAVE|CV_CALL|CV_NOINIT, CV_OnOff, Impl_SetVsync, 0, NULL, NULL, 0, 0, NULL};
+
+static void PS3_AtlasChanged(void);
+// Switches for A/B runs on hardware: 2D texture atlas, batched opaque sprites.
+consvar_t cv_ps3atlas = {"ps3_atlas", "On", CV_CALL, CV_OnOff, PS3_AtlasChanged, 0, NULL, NULL, 0, 0, NULL};
+consvar_t cv_ps3sprbatch = {"ps3_sprbatch", "On", 0, CV_OnOff, NULL, 0, NULL, NULL, 0, 0, NULL};
+
+static void PS3_AtlasChanged(void)
+{
+	ps3gl_atlas_on = cv_ps3atlas.value;
+}
 
 extern UINT8 graphics_started;
 extern UINT8 *screens[5];
@@ -336,6 +347,9 @@ void I_ShutdownGraphics(void)
 	PS3_FreeScreenBuffer();
 	graphics_started = false;
 	gl_frame_open = false;
+	#ifdef HWRENDER
+	PS3_SPUBatch_Shutdown();
+	#endif
 	PS3_RSX_Shutdown();
 }
 

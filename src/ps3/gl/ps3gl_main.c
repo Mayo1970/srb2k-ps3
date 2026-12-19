@@ -199,6 +199,7 @@ void ps3gl_begin_frame(void)
     }
 
     ps3gl.vring.head = 0;
+    ps3gl.vring.cring_head = 0;
 
     ps3gl.dirty     = PS3GL_DIRTY_ALL;
     ps3gl.mv.dirty  = 1;
@@ -233,4 +234,18 @@ void ps3gl_end_frame(void)
             seg == 0 ? PS3GL_LABEL_VRING_SEG0 : PS3GL_LABEL_VRING_SEG1,
             ps3gl.vring.fence_val[seg]);
     }
+}
+
+uint32_t ps3gl_BatchInitialColor(void)
+{
+    return ps3gl_ptr ? ps3gl.imm.color : 0xffffffffu;
+}
+
+uint32_t ps3gl_BatchTextureFlip(GLuint name)
+{
+    ps3gl_texture_t *texture;
+    if (!ps3gl_ptr)
+        return 0;
+    texture = ps3gl_texture_find(name);
+    return texture ? texture->flipped : 0;
 }

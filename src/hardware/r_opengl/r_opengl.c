@@ -31,10 +31,17 @@
 #include "../../ps3/ps3_ogl.h"
 #include "../../ps3/ps3_mem.h"
 #include "../../ps3/ps3_perf.h"
+#include "../../ps3/ps3_spubatch.h"
 /* Prototype from ps3gl.h; declared here so this file does not pull in that GL header. */
 void ps3gl_DrawFans(const float *xyzst, uint32_t stride_bytes,
                     const uint32_t *fan_first, const uint32_t *fan_count,
                     uint32_t num_fans, uint32_t total_verts);
+int ps3gl_DrawPrebuilt24(uint32_t vb_io_off, uint32_t ib_io_off, uint32_t index_count);
+int ps3gl_cring_alloc(uint32_t bytes, uint64_t *out_ea, uint32_t *out_io_off);
+uint32_t ps3gl_BatchInitialColor(void);
+uint32_t ps3gl_BatchTextureFlip(GLuint name);
+extern uint32_t ps3gl_flip_gen;
+void ps3gl_Set2DMode(int on);
 uint32_t ps3gl_ModelUpload(const void *data, uint32_t bytes);
 int ps3gl_DrawModelMesh(uint32_t pos0, uint32_t pos1, uint32_t uv, uint32_t idx,
                         uint32_t count, float weight);
@@ -1204,7 +1211,12 @@ INT32 isExtAvailable(const char *extension, const GLubyte *start)
 // -----------------+
 EXPORT boolean HWRAPI(Init) (void)
 {
-	return LoadGL();
+	boolean result = LoadGL();
+#ifdef _PS3
+	if (result)
+		PS3_SPUBatch_Init();
+#endif
+	return result;
 }
 
 
@@ -1897,6 +1909,50 @@ static void PS3_ChargeBatchArrays(void)
 	ps3_mem_charge_external((int64_t)size - (int64_t)charged);
 	charged = size;
 }
+
+// Polygons [0, ps3KeyOnlyCount) of this batch exist only as SPU key records.
+static boolean ps3KeyOnly = false;
+static int ps3KeyOnlyCount = 0;
+
+static void PS3_PolyFromKey(const spubatch_key_t *key, PolygonArrayEntry *e)
+{
+	memset(&e->surf, 0, sizeof e->surf);
+	e->surf.PolyColor.rgba = key->poly;
+	e->surf.TintColor.rgba = key->tint;
+	e->surf.FadeColor.rgba = key->fade;
+	e->surf.LightInfo.light_level = key->light;
+	e->surf.LightInfo.fade_start = key->fade_start;
+	e->surf.LightInfo.fade_end = key->fade_end;
+	e->vertsIndex = key->verts_index;
+	e->numVerts = key->num_verts;
+	e->polyFlags = key->flags;
+	e->texNum = key->tex;
+	e->shader = key->shader;
+}
+
+// The PPE batch path reads polygonArray; fill it from the keys before it runs.
+static void PS3_RestoreKeyOnlyPolys(void)
+{
+	int i;
+	for (i = 0; i < ps3KeyOnlyCount; i++)
+		PS3_PolyFromKey(PS3_SPUBatch_Key((uint32_t)i), &polygonArray[i]);
+	ps3KeyOnlyCount = 0;
+}
+
+// One-entry cache: polygons arrive in runs that share a texture.
+static uint16_t PS3_TextureFlipBit(GLuint tex)
+{
+	static GLuint cached_tex = 0;
+	static uint32_t cached_gen = 0xFFFFFFFFu;
+	static uint16_t cached_bit = 0;
+	if (tex != cached_tex || ps3gl_flip_gen != cached_gen)
+	{
+		cached_tex = tex;
+		cached_gen = ps3gl_flip_gen;
+		cached_bit = (uint16_t)(ps3gl_BatchTextureFlip(tex) ? 1u : 0u);
+	}
+	return cached_bit;
+}
 #endif
 
 EXPORT void HWRAPI(StartBatching) (void)
@@ -1923,6 +1979,11 @@ EXPORT void HWRAPI(StartBatching) (void)
 		PS3_ChargeBatchArrays();
 #endif
 	}
+#ifdef _PS3
+	PS3_SPUBatch_Reserve((uint32_t)polygonArrayAllocSize);
+	ps3KeyOnly = cv_ps3spubatch.value && gl_allowshaders && PS3_SPUBatch_Available(1);
+	ps3KeyOnlyCount = 0;
+#endif
 	// drawing functions will now collect the drawing data instead of passing it to opengl
 	gl_batching = true;
 	//CONS_Printf("StartBatching end\n");
@@ -1991,6 +2052,256 @@ static int comparePolygonsNoShaders(const void *p1, const void *p2)
 	return 0;
 }
 
+#ifdef _PS3
+static boolean PS3_RenderBatchesSPU(int *sNumVerts, int *sNumCalls, int *sNumShaders,
+	int *sNumTextures, int *sNumPolyFlags, int *sNumColors)
+{
+	uint64_t output_bound;
+	uint64_t out_ea;
+	uint32_t out_io_off;
+	const spubatch_status_t *status;
+	const spubatch_record_t *records;
+	const uint32_t *order;
+	uint32_t record_count, r, expected_first = 0, index_base;
+	int ok;
+	GLuint currentShader, currentTexture;
+	FBITFIELD currentPolyFlags;
+	FSurfaceInfo currentSurfaceInfo;
+	GLRGBAFloat firstPoly = {0,0,0,0};
+	GLRGBAFloat firstTint = {0,0,0,0};
+	GLRGBAFloat firstFade = {0,0,0,0};
+
+	if (!PS3_SPUBatch_Available((uint32_t)polygonArraySize)
+		|| unsortedVertexArraySize < 0)
+		return false;
+	output_bound = (uint64_t)(uint32_t)unsortedVertexArraySize * 30u
+		+ (uint64_t)(uint32_t)polygonArraySize * 144u + 256u;
+	if (output_bound > UINT32_MAX || output_bound > 2u * 1024u * 1024u)
+		return false;
+	if (ps3FanAlloc < (uint32_t)polygonArraySize)
+	{
+		uint32_t *first = malloc((size_t)polygonArraySize * sizeof(*first));
+		uint32_t *count = malloc((size_t)polygonArraySize * sizeof(*count));
+		if (!first || !count)
+		{
+			free(first);
+			free(count);
+			return false;
+		}
+		free(ps3FanFirst);
+		free(ps3FanCount);
+		ps3FanFirst = first;
+		ps3FanCount = count;
+		ps3FanAlloc = polygonArraySize;
+		PS3_ChargeBatchArrays();
+	}
+	if (!ps3gl_cring_alloc((uint32_t)output_bound, &out_ea, &out_io_off))
+		return false;
+
+	PS3_Perf_Begin(PS3_PERF_SPUWAIT);
+	ok = PS3_SPUBatch_Run((uint32_t)polygonArraySize,
+		(uint32_t)unsortedVertexArraySize, (uint64_t)(uintptr_t)unsortedVertexArray,
+		out_ea, (uint32_t)output_bound, out_io_off, ps3gl_BatchInitialColor(), 0x1000u);
+	PS3_Perf_End(PS3_PERF_SPUWAIT);
+	if (!ok)
+		return false;
+	PS3_Perf_Count(PS3_PERF_CNT_SPU_JOBS, 1);
+	status = PS3_SPUBatch_Status();
+	records = PS3_SPUBatch_Records();
+	order = PS3_SPUBatch_Order();
+	record_count = status->num_records;
+	index_base = (status->vert_bytes_used + 127u) & ~127u;
+	if (!records || !order || record_count > (uint32_t)polygonArraySize
+		|| status->out_io_off != out_io_off || index_base > output_bound
+		|| status->index_bytes_used > output_bound - index_base)
+		return false;
+	for (r = 0; r < record_count; r++)
+	{
+		const spubatch_record_t *record = &records[r];
+		uint32_t i;
+		if (!record->count || record->first != expected_first
+			|| record->first > (uint32_t)polygonArraySize
+			|| record->count > (uint32_t)polygonArraySize - record->first
+			|| record->vert_count > 65535u
+			|| (record->vb_off & 15u) || (record->ib_off & 127u)
+			|| record->vb_off > status->vert_bytes_used
+			|| (uint64_t)record->vb_off + (uint64_t)record->vert_count * 24u > status->vert_bytes_used
+			|| record->ib_off < index_base
+			|| (uint64_t)record->ib_off + (uint64_t)record->index_count * 2u
+				> (uint64_t)index_base + status->index_bytes_used
+			|| (uint64_t)out_io_off + record->vb_off > UINT32_MAX
+			|| (uint64_t)out_io_off + record->ib_off > UINT32_MAX)
+			return false;
+		for (i = 0; i < record->count; i++)
+			if (order[record->first + i] >= (uint32_t)polygonArraySize)
+				return false;
+		expected_first += record->count;
+	}
+	if (expected_first != (uint32_t)polygonArraySize)
+		return false;
+
+	for (r = 0; r < record_count; r++)
+	{
+		const spubatch_record_t *record = &records[r];
+		uint32_t index = order[record->first];
+		PolygonArrayEntry entry;
+		GLuint nextShader;
+		GLuint nextTexture;
+		FBITFIELD nextPolyFlags;
+		FSurfaceInfo nextSurfaceInfo;
+		boolean changeShader = false;
+		boolean changeTexture = false;
+		boolean changePolyFlags = false;
+		boolean changeSurfaceInfo = false;
+
+		// Every polygon of an SPU batch has a key; polygonArray may not be filled.
+		PS3_PolyFromKey(PS3_SPUBatch_Key(index), &entry);
+		nextShader = entry.shader;
+		nextTexture = entry.texNum;
+		nextPolyFlags = entry.polyFlags;
+		nextSurfaceInfo = entry.surf;
+		if (nextPolyFlags & PF_NoTexture)
+			nextTexture = 0;
+		if (!r)
+		{
+			currentShader = nextShader;
+			currentTexture = entry.texNum;
+			currentPolyFlags = nextPolyFlags;
+			currentSurfaceInfo = nextSurfaceInfo;
+			gl_currentshaderprogram = currentShader;
+			gl_shaderprogramchanged = true;
+			if (currentPolyFlags & PF_Modulated)
+			{
+				firstPoly.red = byte2float[currentSurfaceInfo.PolyColor.s.red];
+				firstPoly.green = byte2float[currentSurfaceInfo.PolyColor.s.green];
+				firstPoly.blue = byte2float[currentSurfaceInfo.PolyColor.s.blue];
+				firstPoly.alpha = byte2float[currentSurfaceInfo.PolyColor.s.alpha];
+				pglColor4ubv((GLubyte*)&currentSurfaceInfo.PolyColor.s);
+			}
+			firstTint.red = byte2float[currentSurfaceInfo.TintColor.s.red];
+			firstTint.green = byte2float[currentSurfaceInfo.TintColor.s.green];
+			firstTint.blue = byte2float[currentSurfaceInfo.TintColor.s.blue];
+			firstTint.alpha = byte2float[currentSurfaceInfo.TintColor.s.alpha];
+			firstFade.red = byte2float[currentSurfaceInfo.FadeColor.s.red];
+			firstFade.green = byte2float[currentSurfaceInfo.FadeColor.s.green];
+			firstFade.blue = byte2float[currentSurfaceInfo.FadeColor.s.blue];
+			firstFade.alpha = byte2float[currentSurfaceInfo.FadeColor.s.alpha];
+			load_shaders(&currentSurfaceInfo, &firstPoly, &firstTint, &firstFade);
+			if (currentPolyFlags & PF_NoTexture)
+				currentTexture = 0;
+			pglBindTexture(GL_TEXTURE_2D, currentTexture);
+			tex_downloaded = currentTexture;
+			SetBlend(currentPolyFlags);
+		}
+		else
+		{
+			if (currentShader != nextShader)
+				changeShader = true;
+			if (currentTexture != nextTexture)
+				changeTexture = true;
+			if (currentPolyFlags != nextPolyFlags)
+				changePolyFlags = true;
+			if (currentSurfaceInfo.PolyColor.rgba != nextSurfaceInfo.PolyColor.rgba
+				|| currentSurfaceInfo.TintColor.rgba != nextSurfaceInfo.TintColor.rgba
+				|| currentSurfaceInfo.FadeColor.rgba != nextSurfaceInfo.FadeColor.rgba
+				|| currentSurfaceInfo.LightInfo.light_level != nextSurfaceInfo.LightInfo.light_level
+				|| currentSurfaceInfo.LightInfo.fade_start != nextSurfaceInfo.LightInfo.fade_start
+				|| currentSurfaceInfo.LightInfo.fade_end != nextSurfaceInfo.LightInfo.fade_end)
+				changeSurfaceInfo = true;
+
+			if (changeShader)
+			{
+				GLRGBAFloat poly = {0,0,0,0};
+				GLRGBAFloat tint = {0,0,0,0};
+				GLRGBAFloat fade = {0,0,0,0};
+				gl_currentshaderprogram = nextShader;
+				gl_shaderprogramchanged = true;
+				if (nextPolyFlags & PF_Modulated)
+				{
+					poly.red = byte2float[nextSurfaceInfo.PolyColor.s.red];
+					poly.green = byte2float[nextSurfaceInfo.PolyColor.s.green];
+					poly.blue = byte2float[nextSurfaceInfo.PolyColor.s.blue];
+					poly.alpha = byte2float[nextSurfaceInfo.PolyColor.s.alpha];
+				}
+				tint.red = byte2float[nextSurfaceInfo.TintColor.s.red];
+				tint.green = byte2float[nextSurfaceInfo.TintColor.s.green];
+				tint.blue = byte2float[nextSurfaceInfo.TintColor.s.blue];
+				tint.alpha = byte2float[nextSurfaceInfo.TintColor.s.alpha];
+				fade.red = byte2float[nextSurfaceInfo.FadeColor.s.red];
+				fade.green = byte2float[nextSurfaceInfo.FadeColor.s.green];
+				fade.blue = byte2float[nextSurfaceInfo.FadeColor.s.blue];
+				fade.alpha = byte2float[nextSurfaceInfo.FadeColor.s.alpha];
+				load_shaders(&nextSurfaceInfo, &poly, &tint, &fade);
+				currentShader = nextShader;
+				(*sNumShaders)++;
+			}
+			if (changeTexture)
+			{
+				pglBindTexture(GL_TEXTURE_2D, nextTexture);
+				tex_downloaded = nextTexture;
+				currentTexture = nextTexture;
+				(*sNumTextures)++;
+			}
+			if (changePolyFlags)
+			{
+				SetBlend(nextPolyFlags);
+				currentPolyFlags = nextPolyFlags;
+				(*sNumPolyFlags)++;
+			}
+			if (changeSurfaceInfo)
+			{
+				GLRGBAFloat poly = {0,0,0,0};
+				GLRGBAFloat tint = {0,0,0,0};
+				GLRGBAFloat fade = {0,0,0,0};
+				gl_shaderprogramchanged = false;
+				if (nextPolyFlags & PF_Modulated)
+				{
+					poly.red = byte2float[nextSurfaceInfo.PolyColor.s.red];
+					poly.green = byte2float[nextSurfaceInfo.PolyColor.s.green];
+					poly.blue = byte2float[nextSurfaceInfo.PolyColor.s.blue];
+					poly.alpha = byte2float[nextSurfaceInfo.PolyColor.s.alpha];
+					pglColor4ubv((GLubyte*)&nextSurfaceInfo.PolyColor.s);
+				}
+				tint.red = byte2float[nextSurfaceInfo.TintColor.s.red];
+				tint.green = byte2float[nextSurfaceInfo.TintColor.s.green];
+				tint.blue = byte2float[nextSurfaceInfo.TintColor.s.blue];
+				tint.alpha = byte2float[nextSurfaceInfo.TintColor.s.alpha];
+				fade.red = byte2float[nextSurfaceInfo.FadeColor.s.red];
+				fade.green = byte2float[nextSurfaceInfo.FadeColor.s.green];
+				fade.blue = byte2float[nextSurfaceInfo.FadeColor.s.blue];
+				fade.alpha = byte2float[nextSurfaceInfo.FadeColor.s.alpha];
+				load_shaders(&nextSurfaceInfo, &poly, &tint, &fade);
+				currentSurfaceInfo = nextSurfaceInfo;
+				(*sNumColors)++;
+			}
+		}
+
+		if (!ps3gl_DrawPrebuilt24(out_io_off + record->vb_off,
+			out_io_off + record->ib_off, record->index_count))
+		{
+			uint32_t i, fan_verts = 0;
+			for (i = 0; i < record->count; i++)
+			{
+				const spubatch_key_t *key = PS3_SPUBatch_Key(order[record->first + i]);
+				ps3FanFirst[i] = key->verts_index;
+				ps3FanCount[i] = key->num_verts;
+				fan_verts += key->num_verts;
+			}
+			ps3gl_DrawFans(&unsortedVertexArray[0].x, sizeof(FOutVector), ps3FanFirst,
+				ps3FanCount, record->count, fan_verts);
+			PS3_Perf_Count(PS3_PERF_CNT_SPU_FALLBACKS, 1);
+		}
+		(*sNumCalls)++;
+		*sNumVerts += record->index_count;
+	}
+	polygonArraySize = 0;
+	unsortedVertexArraySize = 0;
+	ps3KeyOnlyCount = 0;
+	PS3_ChargeBatchArrays();
+	return true;
+}
+#endif
+
 // the parameters for this functions (numPolys etc.) are used to return rendering stats
 EXPORT void HWRAPI(RenderBatches) (int *sNumPolys, int *sNumVerts, int *sNumCalls, int *sNumShaders, int *sNumTextures, int *sNumPolyFlags, int *sNumColors)
 {
@@ -2022,8 +2333,14 @@ EXPORT void HWRAPI(RenderBatches) (int *sNumPolys, int *sNumVerts, int *sNumCall
 
 	//CONS_Printf("RenderBatches\n");
 	gl_batching = false;// no longer collecting batches
+#ifdef _PS3
+	ps3KeyOnly = false;
+#endif
 	if (!polygonArraySize)
 	{
+#ifdef _PS3
+		ps3KeyOnlyCount = 0;
+#endif
 		*sNumPolys = *sNumCalls = *sNumShaders = *sNumTextures = *sNumPolyFlags = *sNumColors = 0;
 		return;// nothing to draw
 	}
@@ -2031,6 +2348,17 @@ EXPORT void HWRAPI(RenderBatches) (int *sNumPolys, int *sNumVerts, int *sNumCall
 	*sNumPolys = polygonArraySize;
 	*sNumCalls = *sNumVerts = 0;
 	*sNumShaders = *sNumTextures = *sNumPolyFlags = *sNumColors = 1;
+#ifdef _PS3
+	if (cv_ps3spubatch.value && gl_allowshaders)
+	{
+		if (PS3_SPUBatch_Available((uint32_t)polygonArraySize)
+			&& PS3_RenderBatchesSPU(sNumVerts, sNumCalls, sNumShaders,
+				sNumTextures, sNumPolyFlags, sNumColors))
+			return;
+		PS3_Perf_Count(PS3_PERF_CNT_SPU_FALLBACKS, 1);
+	}
+	PS3_RestoreKeyOnlyPolys();
+#endif
 	// init polygonIndexArray
 	for (i = 0; i < polygonArraySize; i++)
 	{
@@ -2421,6 +2749,9 @@ EXPORT void HWRAPI(DrawPolygon) (FSurfaceInfo *pSurf, FOutVector *pOutVerts, FUI
 			// also need to redo the index array, dont need to copy it though
 			free(polygonIndexArray);
 			polygonIndexArray = malloc(polygonArrayAllocSize * sizeof(unsigned int));
+#ifdef _PS3
+			PS3_SPUBatch_Reserve((uint32_t)polygonArrayAllocSize);
+#endif
 		}
 
 		while (unsortedVertexArraySize + (int)iNumPts > unsortedVertexArrayAllocSize)
@@ -2435,13 +2766,48 @@ EXPORT void HWRAPI(DrawPolygon) (FSurfaceInfo *pSurf, FOutVector *pOutVerts, FUI
 		}
 
 		// add the polygon data to the arrays
-
+#ifdef _PS3
+		{
+			spubatch_key_t *key = PS3_SPUBatch_Key((uint32_t)polygonArraySize);
+			// A key-only polygon must extend the key-only prefix; anything else also goes to polygonArray.
+			if (!(key && ps3KeyOnly && ps3KeyOnlyCount == polygonArraySize && iNumPts <= 65535u))
+			{
+				polygonArray[polygonArraySize].surf = *pSurf;
+				polygonArray[polygonArraySize].vertsIndex = unsortedVertexArraySize;
+				polygonArray[polygonArraySize].numVerts = iNumPts;
+				polygonArray[polygonArraySize].polyFlags = PolyFlags;
+				polygonArray[polygonArraySize].texNum = tex_downloaded;
+				polygonArray[polygonArraySize].shader = gl_currentshaderprogram;
+			}
+			else
+				ps3KeyOnlyCount++;
+			if (key)
+			{
+				key->shader_key = (PolyFlags & PF_NoTexture) ? -1 : (int32_t)gl_currentshaderprogram;
+				key->shader = gl_currentshaderprogram;
+				key->tex = (PolyFlags & PF_NoTexture) ? 0 : tex_downloaded;
+				key->flags = PolyFlags;
+				key->poly = pSurf->PolyColor.rgba;
+				key->tint = pSurf->TintColor.rgba;
+				key->fade = pSurf->FadeColor.rgba;
+				key->light = (uint32_t)pSurf->LightInfo.light_level;
+				key->fade_start = (uint32_t)pSurf->LightInfo.fade_start;
+				key->fade_end = (uint32_t)pSurf->LightInfo.fade_end;
+				key->verts_index = (uint32_t)unsortedVertexArraySize;
+				key->num_verts = (uint16_t)iNumPts;
+				key->bits = PS3_TextureFlipBit(key->tex);
+				if (iNumPts > 65535u)
+					key->bits |= SPUBATCH_KEY_INVALID_VERTS;
+			}
+		}
+#else
 		polygonArray[polygonArraySize].surf = *pSurf;
 		polygonArray[polygonArraySize].vertsIndex = unsortedVertexArraySize;
 		polygonArray[polygonArraySize].numVerts = iNumPts;
 		polygonArray[polygonArraySize].polyFlags = PolyFlags;
 		polygonArray[polygonArraySize].texNum = tex_downloaded;
 		polygonArray[polygonArraySize].shader = gl_currentshaderprogram;
+#endif
 		polygonArraySize++;
 
 		memcpy(&unsortedVertexArray[unsortedVertexArraySize], pOutVerts, iNumPts * sizeof(FOutVector));
@@ -2502,6 +2868,44 @@ EXPORT void HWRAPI(DrawPolygon) (FSurfaceInfo *pSurf, FOutVector *pOutVerts, FUI
 	PS3_Perf_End(PS3_PERF_GLPOLY);
 #endif
 }
+
+#ifdef _PS3
+// Quads with one surface as one draw, with the texture and shader already set. Not while batching.
+void PS3_DrawQuads(FSurfaceInfo *pSurf, const FOutVector *verts, UINT32 numquads, FBITFIELD PolyFlags)
+{
+	static uint32_t first[512], count[512];
+	GLRGBAFloat poly, tint, fade;
+	UINT32 i;
+
+	if (!numquads || numquads > 512)
+		return;
+	if (!count[0])
+		for (i = 0; i < 512; i++)
+		{
+			first[i] = i * 4;
+			count[i] = 4;
+		}
+
+	PS3_Perf_Begin(PS3_PERF_GLPOLY);
+	SetBlend(PolyFlags);
+	pglColor4ubv((GLubyte*)&pSurf->PolyColor.s);
+	poly.red    = byte2float[pSurf->PolyColor.s.red];
+	poly.green  = byte2float[pSurf->PolyColor.s.green];
+	poly.blue   = byte2float[pSurf->PolyColor.s.blue];
+	poly.alpha  = byte2float[pSurf->PolyColor.s.alpha];
+	tint.red    = byte2float[pSurf->TintColor.s.red];
+	tint.green  = byte2float[pSurf->TintColor.s.green];
+	tint.blue   = byte2float[pSurf->TintColor.s.blue];
+	tint.alpha  = byte2float[pSurf->TintColor.s.alpha];
+	fade.red    = byte2float[pSurf->FadeColor.s.red];
+	fade.green  = byte2float[pSurf->FadeColor.s.green];
+	fade.blue   = byte2float[pSurf->FadeColor.s.blue];
+	fade.alpha  = byte2float[pSurf->FadeColor.s.alpha];
+	load_shaders(pSurf, &poly, &tint, &fade);
+	ps3gl_DrawFans(&verts[0].x, sizeof(FOutVector), first, count, numquads, numquads * 4);
+	PS3_Perf_End(PS3_PERF_GLPOLY);
+}
+#endif
 
 // Sky dome code, taken/backported from SRB2
 
@@ -3489,6 +3893,9 @@ EXPORT void HWRAPI(SetTransform) (FTransform *stransform)
 	pglMatrixMode(GL_MODELVIEW);
 
 	pglGetFloatv(GL_MODELVIEW_MATRIX, modelMatrix); // added for new coronas' code (without depth buffer)
+#ifdef _PS3
+	ps3gl_Set2DMode(stransform == NULL);
+#endif
 }
 
 EXPORT INT32  HWRAPI(GetTextureUsed) (void)

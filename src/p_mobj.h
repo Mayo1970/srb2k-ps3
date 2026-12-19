@@ -430,6 +430,11 @@ typedef struct precipmobj_s
 	INT32 tics; // state tic counter
 	state_t *state;
 	INT32 flags; // flags from mobjinfo tables
+#ifdef _PS3
+	struct precipmobj_s *bnext; // next drop in the same map block (p_maputl.c)
+	UINT32 thunktic; // preciptic when the renderer last moved it (p_tick.c)
+	UINT32 floorstamp; // precipfloorstamp when floorz was last worked out (p_mobj.c)
+#endif
 } precipmobj_t;
 
 typedef struct actioncache_s

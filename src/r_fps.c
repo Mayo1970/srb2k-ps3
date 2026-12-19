@@ -296,6 +296,11 @@ void R_InterpolateMobjState(mobj_t *mobj, fixed_t frac, interpmobjstate_t *out)
 	out->z = R_LerpFixed(mobj->old_z, mobj->z, frac);
 	out->scale = mobj->resetinterp ? mobj->scale : R_LerpFixed(mobj->old_scale, mobj->scale, frac);
 
+#ifdef _PS3
+	if (mobj->old_x == mobj->x && mobj->old_y == mobj->y)
+		out->subsector = mobj->subsector; // not moved: no BSP walk
+	else
+#endif
 	out->subsector = R_PointInSubsector(out->x, out->y);
 
 	if (mobj->player)
@@ -326,6 +331,11 @@ void R_InterpolatePrecipMobjState(precipmobj_t *mobj, fixed_t frac, interpmobjst
 	out->z = R_LerpFixed(mobj->old_z, mobj->z, frac);
 	out->scale = FRACUNIT;
 
+#ifdef _PS3
+	if (mobj->old_x == mobj->x && mobj->old_y == mobj->y)
+		out->subsector = mobj->subsector; // not moved: no BSP walk
+	else
+#endif
 	out->subsector = R_PointInSubsector(out->x, out->y);
 
 	out->angle = R_LerpAngle(mobj->old_angle, mobj->angle, frac);

@@ -71,6 +71,7 @@
 #include "m_misc.h" // M_MapNumber
 #ifdef _PS3
 #include "ps3/ps3_platform.h"
+#include "ps3/ps3_perf.h"
 #endif
 
 #ifdef HWRENDER
@@ -1650,7 +1651,13 @@ void *W_CacheLumpNumPwad(UINT16 wad, UINT16 lump, INT32 tag)
 	if (!lumpcache[lump])
 	{
 		void *ptr = Z_Malloc(W_LumpLengthPwad(wad, lump), tag, &lumpcache[lump]);
+#ifdef _PS3
+		const unsigned long long start = PS3_Perf_LoadStart();
+#endif
 		W_ReadLumpHeaderPwad(wad, lump, ptr, 0, 0);  // read the lump in full
+#ifdef _PS3
+		PS3_Perf_LoadEnd(start, "lump", wadfiles[wad]->lumpinfo[lump].name);
+#endif
 	}
 	else
 		Z_ChangeTag(lumpcache[lump], tag);
@@ -1771,7 +1778,11 @@ static inline void *W_CachePatchNumPwad(UINT16 wad, UINT16 lump, INT32 tag)
 
 		// Run HWR_MakePatch in all cases, to recalculate some things
 		HWR_MakePatch(ptr, grPatch, grPatch->mipmap, false);
+#ifdef _PS3
+		HWR_ReleasePatchLump(ptr, W_LumpLengthPwad(wad, lump), false);
+#else
 		Z_Free(ptr);
+#endif
 	}
 
 	// return GLPatch_t, which can be casted to (patch_t) with valid patch header info

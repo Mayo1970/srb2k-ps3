@@ -794,12 +794,62 @@ void P_UnsetThingPosition(mobj_t *thing)
 	}
 }
 
+#ifdef _PS3
+// Drops never move sideways, so chains per map block let the renderer look only near the view.
+static precipmobj_t **precipblocks; // bmapwidth*bmapheight chains
+static precipmobj_t *precipoutside; // drops that are in no block
+
+static precipmobj_t **P_PrecipChain(const precipmobj_t *thing)
+{
+	const INT64 bx = ((INT64)thing->x - bmaporgx) >> MAPBLOCKSHIFT;
+	const INT64 by = ((INT64)thing->y - bmaporgy) >> MAPBLOCKSHIFT;
+
+	if (!precipblocks || bx < 0 || by < 0 || bx >= bmapwidth || by >= bmapheight)
+		return &precipoutside;
+	return &precipblocks[(size_t)by*bmapwidth + (size_t)bx];
+}
+
+precipmobj_t *P_PrecipInBlock(INT32 bx, INT32 by)
+{
+	if (!precipblocks || bx < 0 || by < 0 || bx >= bmapwidth || by >= bmapheight)
+		return NULL;
+	return precipblocks[(size_t)by*bmapwidth + (size_t)bx];
+}
+
+precipmobj_t *P_PrecipOutsideBlocks(void)
+{
+	return precipoutside;
+}
+
+void P_ClearPrecipBlocks(void)
+{
+	if (precipblocks)
+		Z_Free(precipblocks);
+	precipblocks = NULL;
+	precipoutside = NULL;
+}
+#endif
+
 void P_UnsetPrecipThingPosition(precipmobj_t *thing)
 {
 	precipmobj_t **sprev = thing->sprev;
 	precipmobj_t  *snext = thing->snext;
 	if ((*sprev = snext) != NULL)  // unlink from sector list
 		snext->sprev = sprev;
+
+#ifdef _PS3
+	{
+		precipmobj_t **link;
+
+		// bnext stays set: the renderer may be walking this chain.
+		for (link = P_PrecipChain(thing); *link; link = &(*link)->bnext)
+			if (*link == thing)
+			{
+				*link = thing->bnext;
+				break;
+			}
+	}
+#endif
 
 	precipsector_list = thing->touching_sectorlist;
 	thing->touching_sectorlist = NULL; //to be restored by P_SetPrecipThingPosition
@@ -941,6 +991,14 @@ void P_SetPrecipitationThingPosition(precipmobj_t *thing)
 		snext->sprev = &thing->snext;
 	thing->sprev = link;
 	*link = thing;
+
+#ifdef _PS3
+	if (!precipblocks && bmapwidth > 0 && bmapheight > 0)
+		Z_Calloc((size_t)bmapwidth*bmapheight*sizeof (*precipblocks), PU_LEVEL, &precipblocks);
+	link = P_PrecipChain(thing);
+	thing->bnext = *link;
+	*link = thing;
+#endif
 
 	P_CreatePrecipSecNodeList(thing, thing->x, thing->y);
 	thing->touching_sectorlist = precipsector_list; // Attach to Thing's precipmobj_t

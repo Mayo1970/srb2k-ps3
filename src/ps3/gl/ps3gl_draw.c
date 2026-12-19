@@ -277,6 +277,25 @@ static void bind_vertex_attribs24(gcmContextData *ctx, uint32_t vb_offset)
                              GCM_LOCATION_RSX);
 }
 
+static void bind_vertex_attribs24_cell(gcmContextData *ctx, uint32_t vb_offset)
+{
+    rsxBindVertexArrayAttrib(ctx, GCM_VERTEX_ATTRIB_POS, 0,
+                             vb_offset, PS3GL_VERTEX24_SIZE, 3,
+                             GCM_VERTEX_DATA_TYPE_F32,
+                             GCM_LOCATION_CELL);
+    rsxBindVertexArrayAttrib(ctx, GCM_VERTEX_ATTRIB_TEX0, 0,
+                             vb_offset + 12, PS3GL_VERTEX24_SIZE, 2,
+                             GCM_VERTEX_DATA_TYPE_F32,
+                             GCM_LOCATION_CELL);
+    rsxBindVertexArrayAttrib(ctx, GCM_VERTEX_ATTRIB_TEX1, 0, 0, 0, 0,
+                             GCM_VERTEX_DATA_TYPE_F32,
+                             GCM_LOCATION_CELL);
+    rsxBindVertexArrayAttrib(ctx, GCM_VERTEX_ATTRIB_COLOR0, 0,
+                             vb_offset + 20, PS3GL_VERTEX24_SIZE, 4,
+                             GCM_VERTEX_DATA_TYPE_U8,
+                             GCM_LOCATION_CELL);
+}
+
 /* Copies vertices [first, first + count) into the vertex ring in one sequential pass and binds them. */
 static int upload_vertices(gcmContextData *ctx, int first, int count)
 {
@@ -359,6 +378,53 @@ static ps3gl_vertex_t pend_verts[PEND_MAX_VERTS];
 static uint16_t pend_fan[PEND_MAX_FANS];
 static uint32_t pend_nverts, pend_nfans;
 static uint32_t merged_draws;
+static int pend_page; /* atlas page the pending fans sample, 0 = the bound texture */
+
+int ps3gl_pending_atlas_page(void)
+{
+    return pend_nfans ? pend_page : 0;
+}
+
+/* Atlas page for a 2D fan whose texcoords stay in [0,1], so a clamped slot samples like the texture. */
+static int fan_atlas_page(const ps3gl_src_t *tc0, GLint first, GLsizei count,
+                          float *au, float *av, float *su, float *sv)
+{
+    const ps3gl_tmu_t *t1 = &ps3gl.tmu[1];
+    const uint8_t *tp;
+
+    if (!ps3gl_atlas_on || !ps3gl_mode2d || ps3gl.current_program || !ps3gl.tmu[0].enabled
+        || (t1->enabled && t1->bound && t1->bound->data))
+        return 0;
+    tp = tc0->p + (size_t)first * tc0->stride;
+    for (GLsizei i = 0; i < count; i++, tp += tc0->stride) {
+        const float *t = (const float *)tp;
+        if (!(t[0] >= 0.0f && t[0] <= 1.0f && t[1] >= 0.0f && t[1] <= 1.0f))
+            return 0;
+    }
+    return ps3gl_atlas_slot(ps3gl.tmu[0].bound, au, av, su, sv);
+}
+
+static void record_fan_atlas(const ps3gl_src_t *pos, const ps3gl_src_t *tc0, GLint first, GLsizei count,
+                             float au, float av, float su, float sv)
+{
+    const uint8_t *pp = pos->p + (size_t)first * pos->stride;
+    const uint8_t *tp = tc0->p + (size_t)first * tc0->stride;
+    const uint32_t imm_c = ps3gl.imm.color;
+    ps3gl_vertex_t *o = &pend_verts[pend_nverts];
+
+    for (GLsizei i = 0; i < count; i++, o++) {
+        const float *v = (const float *)pp;
+        const float *t = (const float *)tp;
+        o->x = v[0]; o->y = v[1]; o->z = v[2]; o->w = 1.0f;
+        o->u0 = au + t[0] * su; o->v0 = av + t[1] * sv;
+        o->u1 = 0.0f; o->v1 = 0.0f;
+        o->color = imm_c;
+        pp += pos->stride;
+        tp += tc0->stride;
+    }
+    pend_fan[pend_nfans++] = (uint16_t)count;
+    pend_nverts += (uint32_t)count;
+}
 
 /* Same sources as the upload_vertices fast path: float xyz, float st, no tc1, no colour array. */
 static int fan_sources(ps3gl_src_t *pos, ps3gl_src_t *tc0)
@@ -401,11 +467,19 @@ void ps3gl_DrawArrays(GLenum mode, GLint first, GLsizei count)
 
     if (mode == GL_TRIANGLE_FAN && count >= 3 && count <= PEND_MAX_VERTS && first >= 0
         && fan_sources(&pos, &tc0)) {
+        float au = 0.0f, av = 0.0f, su = 1.0f, sv = 1.0f;
+        int page = fan_atlas_page(&tc0, first, count, &au, &av, &su, &sv);
         /* Flushed before the timer starts so the flush is not counted inside GLSUBMIT twice. */
+        if (pend_nfans && page != pend_page)
+            ps3gl_flush_pending();
         if (pend_nverts + (uint32_t)count > PEND_MAX_VERTS || pend_nfans == PEND_MAX_FANS)
             ps3gl_flush_pending();
         PS3_Perf_Begin(PS3_PERF_GLSUBMIT);
-        record_fan(&pos, &tc0, first, count);
+        if (page)
+            record_fan_atlas(&pos, &tc0, first, count, au, av, su, sv);
+        else
+            record_fan(&pos, &tc0, first, count);
+        pend_page = page;
         PS3_Perf_End(PS3_PERF_GLSUBMIT);
         return;
     }
@@ -619,6 +693,29 @@ void ps3gl_DrawFans(const float *xyzst, uint32_t stride_bytes,
     PS3_Perf_End(PS3_PERF_GLSUBMIT);
 }
 
+int ps3gl_DrawPrebuilt24(uint32_t vb_io_off, uint32_t ib_io_off, uint32_t index_count)
+{
+    gcmContextData *ctx;
+    if (!ps3gl.current_program)
+        return 0;
+    ps3gl_flush_pending();
+    PS3_Perf_Begin(PS3_PERF_GLSUBMIT);
+    if (!index_count) {
+        PS3_Perf_End(PS3_PERF_GLSUBMIT);
+        return 1;
+    }
+    ctx = begin_draw();
+    if (!ctx) {
+        PS3_Perf_End(PS3_PERF_GLSUBMIT);
+        return 0;
+    }
+    bind_vertex_attribs24_cell(ctx, vb_io_off);
+    rsxDrawIndexArray(ctx, GCM_TYPE_TRIANGLES, ib_io_off, index_count,
+                      GCM_INDEX_TYPE_16B, GCM_LOCATION_CELL);
+    PS3_Perf_End(PS3_PERF_GLSUBMIT);
+    return 1;
+}
+
 /* Each pending fan is a run of GL_TRIANGLE_FAN vertices; the flush emits them as one GL_TRIANGLES draw. */
 void ps3gl_flush_pending(void)
 {
@@ -632,6 +729,8 @@ void ps3gl_flush_pending(void)
     /* Cleared first: begin_draw re-enters through ps3gl_get_ctx -> ps3gl_restore_if_needed. */
     pend_nverts = 0;
     pend_nfans = 0;
+    ps3gl_tex0_override = ps3gl_atlas_page_texture(pend_page);
+    pend_page = 0;
 
     PS3_Perf_Begin(PS3_PERF_GLSUBMIT);
     for (uint32_t f = 0; f < nfans; f++) {
@@ -640,6 +739,7 @@ void ps3gl_flush_pending(void)
     }
 
     ctx = begin_draw();
+    ps3gl_tex0_override = NULL;
     dst = ctx ? ps3gl_vring_alloc((int)nverts, &vb_offset) : NULL;
     if (!dst) {
         PS3_Perf_End(PS3_PERF_GLSUBMIT);

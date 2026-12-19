@@ -236,6 +236,14 @@ mobj_t *P_SpawnMobj(fixed_t x, fixed_t y, fixed_t z, mobjtype_t type);
 mobj_t *P_SpawnShadowMobj(mobj_t * caster);
 
 void P_RecalcPrecipInSector(sector_t *sector);
+#ifdef _PS3
+extern thinker_t precipcap;
+extern UINT32 preciptic;
+void P_AddPrecipThinker(thinker_t *thinker);
+precipmobj_t *P_PrecipInBlock(INT32 bx, INT32 by);
+precipmobj_t *P_PrecipOutsideBlocks(void);
+void P_ClearPrecipBlocks(void);
+#endif
 void P_PrecipitationEffects(void);
 
 void P_RemoveMobj(mobj_t *th);

@@ -220,6 +220,27 @@ void PS3_RSX_WaitIdle(void)
 		PS3_RSX_WaitFlips(1);
 }
 
+// Two reports per framebuffer; each report also stores the RSX time.
+// Do not use rsxSetTimeStamp: it misplaces its argument, and the RSX hangs.
+#define RSX_STAMP_FIRST 64
+static int ps3_stamped[RSX_FB_COUNT];
+
+static void PS3_RSX_StampBegin(void)
+{
+	const u32 index = RSX_STAMP_FIRST + 2 * ps3_current_fb;
+
+	// The flip wait has passed, so the last frame in this buffer is finished.
+	if (ps3_stamped[ps3_current_fb])
+	{
+		const u64 start = gcmGetTimeStamp(index), end = gcmGetTimeStamp(index + 1);
+		if (end > start)
+			PS3_Perf_Gpu(end - start);
+	}
+	ps3_stamped[ps3_current_fb] = ps3_perf_on;
+	if (ps3_perf_on)
+		rsxSetReport(ps3_gcm_context, GCM_ZPASS_PIXEL_CNT, index);
+}
+
 void PS3_RSX_BeginFrame(void)
 {
 	if (!ps3_rsx_ready)
@@ -227,6 +248,7 @@ void PS3_RSX_BeginFrame(void)
 	if ((uintptr_t)ps3_gcm_context <= 0x1000 && (uintptr_t)ps3_gcm_context_backup > 0x1000)
 		ps3_gcm_context = ps3_gcm_context_backup;
 	PS3_RSX_WaitFlips(0);
+	PS3_RSX_StampBegin();
 	PS3_RSX_SetRenderTarget(ps3_current_fb);
 	ps3gl_begin_frame();
 }
@@ -238,6 +260,8 @@ void PS3_RSX_EndFrame(void)
 	if ((uintptr_t)ps3_gcm_context <= 0x1000 && (uintptr_t)ps3_gcm_context_backup > 0x1000)
 		ps3_gcm_context = ps3_gcm_context_backup;
 	ps3gl_end_frame();
+	if (ps3_stamped[ps3_current_fb])
+		rsxSetReport(ps3_gcm_context, GCM_ZPASS_PIXEL_CNT, RSX_STAMP_FIRST + 2 * ps3_current_fb + 1);
 	gcmSetWaitFlip(ps3_gcm_context);
 	gcmSetFlip(ps3_gcm_context, ps3_current_fb);
 	rsxFlushBuffer(ps3_gcm_context);

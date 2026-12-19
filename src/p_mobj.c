@@ -3752,10 +3752,19 @@ animonly:
 	}
 }
 
+#ifdef _PS3
+// Goes up each time a floor moves under the weather; a drop compares it when it is moved.
+static UINT32 precipfloorstamp = 1;
+#endif
+
 static void CalculatePrecipFloor(precipmobj_t *mobj)
 {
 	// recalculate floorz each time
 	const sector_t *mobjsecsubsec;
+#ifdef _PS3
+	if (mobj)
+		mobj->floorstamp = precipfloorstamp;
+#endif
 	if (mobj && mobj->subsector && mobj->subsector->sector)
 		mobjsecsubsec = mobj->subsector->sector;
 	else
@@ -3790,16 +3799,39 @@ static void CalculatePrecipFloor(precipmobj_t *mobj)
 
 void P_RecalcPrecipInSector(sector_t *sector)
 {
+#ifndef _PS3
 	mprecipsecnode_t *psecnode;
+#endif
 
 	if (!sector)
 		return;
 
 	sector->moved = true; // Recalc lighting and things too, maybe
 
+#ifdef _PS3
+	// Lazy: only a drop that is drawn needs its floor (P_PrecipFloorDue).
+	if (!++precipfloorstamp)
+		precipfloorstamp = 1; // 0 is a sector that never moved
+	sector->ps3precipstamp = precipfloorstamp;
+#else
 	for (psecnode = sector->touching_preciplist; psecnode; psecnode = psecnode->m_thinglist_next)
 		CalculatePrecipFloor(psecnode->m_thing);
+#endif
 }
+
+#ifdef _PS3
+static void P_PrecipFloorDue(precipmobj_t *mobj)
+{
+	const mprecipsecnode_t *node;
+
+	for (node = mobj->touching_sectorlist; node; node = node->m_sectorlist_next)
+		if (node->m_sector->ps3precipstamp && (INT32)(node->m_sector->ps3precipstamp - mobj->floorstamp) > 0)
+		{
+			CalculatePrecipFloor(mobj);
+			return;
+		}
+}
+#endif
 
 //
 // P_NullPrecipThinker
@@ -3814,6 +3846,9 @@ void P_NullPrecipThinker(precipmobj_t *mobj)
 
 void P_SnowThinker(precipmobj_t *mobj)
 {
+#ifdef _PS3
+	P_PrecipFloorDue(mobj);
+#endif
 	R_ResetPrecipitationMobjInterpolationState(mobj);
 
 	P_CycleStateAnimation((mobj_t *)mobj);
@@ -3828,6 +3863,9 @@ void P_SnowThinker(precipmobj_t *mobj)
 
 void P_RainThinker(precipmobj_t *mobj)
 {
+#ifdef _PS3
+	P_PrecipFloorDue(mobj);
+#endif
 	R_ResetPrecipitationMobjInterpolationState(mobj);
 
 	P_CycleStateAnimation((mobj_t *)mobj);
@@ -10123,7 +10161,12 @@ static precipmobj_t *P_SpawnPrecipMobj(fixed_t x, fixed_t y, fixed_t z, mobjtype
 	mobj->momz = mobjinfo[type].speed;
 
 	mobj->thinker.function.acp1 = (actionf_p1)P_NullPrecipThinker;
+#ifdef _PS3
+	P_AddPrecipThinker(&mobj->thinker);
+	mobj->thunktic = preciptic - 1; // not moved in this tic yet
+#else
 	P_AddThinker(&mobj->thinker);
+#endif
 
 	CalculatePrecipFloor(mobj);
 
@@ -10316,6 +10359,12 @@ void P_RemovePrecipMobj(precipmobj_t *mobj)
 	}
 
 	// free block
+#ifdef _PS3
+	// The weather list is never run, so the main list frees the drop (the renderer may still hold it).
+	mobj->thinker.next->prev = mobj->thinker.prev;
+	mobj->thinker.prev->next = mobj->thinker.next;
+	P_AddThinker(&mobj->thinker);
+#endif
 	P_RemoveThinker((thinker_t *)mobj);
 }
 

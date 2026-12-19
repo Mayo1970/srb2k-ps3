@@ -22,6 +22,9 @@
 #include "f_finale.h"
 #include "lua_hud.h"	// For Lua hud checks
 #include "lua_hook.h"	// For MobjDamage and ShouldDamage
+#if defined(_PS3) && defined(HWRENDER)
+#include "hardware/hw_glob.h" // HWR_GetMappedPatch
+#endif
 
 // SOME IMPORTANT VARIABLES DEFINED IN DOOMDEF.H:
 // gamespeed is cc (0 for easy, 1 for normal, 2 for hard)
@@ -7018,6 +7021,40 @@ INT32 K_calcSplitFlags(INT32 snapflags)
 
 	return (splitflags|snapflags);
 }
+
+#if defined(_PS3) && defined(HWRENDER)
+// Uploads the HUD pictures that a racer of this colour draws in colour, as K_drawInput and others do.
+void K_PrecacheColoredHUD(UINT8 color)
+{
+	const UINT8 offset = ((splitscreen > 1) ? 1 : 0);
+	patch_t *items[] = {
+		kp_sneaker[offset], kp_rocketsneaker[offset], kp_banana[offset], kp_eggman[offset],
+		kp_orbinaut[3+offset], kp_jawz[offset], kp_mine[offset], kp_ballhog[offset],
+		kp_selfpropelledbomb[offset], kp_grow[offset], kp_shrink[offset], kp_thundershield[offset],
+		kp_hyudoro[offset]
+	};
+	const UINT8 *rainbow = R_GetTranslationColormap(TC_RAINBOW, color, GTC_CACHE);
+	const UINT8 *blink = R_GetTranslationColormap(TC_BLINK, SKINCOLOR_WHITE, GTC_CACHE);
+	const UINT8 *map = R_GetTranslationColormap(TC_DEFAULT, color, GTC_CACHE);
+	size_t i;
+
+	for (i = 0; i < 2; i++)
+		HWR_GetMappedPatch((GLPatch_t *)kp_lapanim_emblem[i], map);
+	map = R_GetTranslationColormap(0, color, GTC_CACHE);
+	for (i = 0; i < 5; i++)
+		HWR_GetMappedPatch((GLPatch_t *)kp_inputwheel[i], map);
+	for (i = 0; i < sizeof (items) / sizeof (items[0]); i++)
+	{
+		HWR_GetMappedPatch((GLPatch_t *)items[i], rainbow);
+		HWR_GetMappedPatch((GLPatch_t *)items[i], blink);
+	}
+	for (i = (offset ? 7 : 0); i < (size_t)(offset ? 13 : 7); i++)
+	{
+		HWR_GetMappedPatch((GLPatch_t *)kp_invincibility[i], rainbow);
+		HWR_GetMappedPatch((GLPatch_t *)kp_invincibility[i], blink);
+	}
+}
+#endif
 
 static void K_drawKartItem(void)
 {

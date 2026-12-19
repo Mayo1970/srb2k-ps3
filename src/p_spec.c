@@ -2059,10 +2059,16 @@ void P_SwitchWeather(INT32 weathernum)
 		thinker_t *think;
 		precipmobj_t *precipmobj;
 
+#ifdef _PS3
+		// P_RemovePrecipMobj takes each drop out of the weather list.
+		while ((think = precipcap.next) != &precipcap)
+		{
+#else
 		for (think = thinkercap.next; think != &thinkercap; think = think->next)
 		{
 			if (think->function.acp1 != (actionf_p1)P_NullPrecipThinker)
 				continue; // not a precipmobj thinker
+#endif
 
 			precipmobj = (precipmobj_t *)think;
 
@@ -2075,7 +2081,11 @@ void P_SwitchWeather(INT32 weathernum)
 		precipmobj_t *precipmobj;
 		state_t *st;
 
+#ifdef _PS3
+		for (think = precipcap.next; think != &precipcap; think = think->next)
+#else
 		for (think = thinkercap.next; think != &thinkercap; think = think->next)
+#endif
 		{
 			if (think->function.acp1 != (actionf_p1)P_NullPrecipThinker)
 				continue; // not a precipmobj thinker

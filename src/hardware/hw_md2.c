@@ -43,6 +43,9 @@
 
 #include "hw_main.h"
 #include "../v_video.h"
+#ifdef _PS3
+#include "../ps3/ps3_perf.h"
+#endif
 #ifdef HAVE_PNG
 
 #ifndef _MSC_VER
@@ -1024,7 +1027,40 @@ skippixel:
 
 #undef SETBRIGHTNESS
 
+#ifdef _PS3
+// The memory budget can purge a model picture that is still in VRAM; blending needs its pixels again.
+static boolean PS3_ReloadModelPicture(const char *filename, GLPatch_t *grpatch)
+{
+	GLMipmap_t *grmip = grpatch->mipmap;
+	int w = 0, h = 0;
+	boolean loaded = false;
+
+	// Locked, so that loading the other picture cannot purge this one.
+	Z_ChangeTag(grmip->grInfo.data, PU_HWRCACHE);
+	if (grmip->grInfo.data)
+		return true;
+
+#ifdef HAVE_PNG
+	loaded = (PNG_Load(filename, &w, &h, grpatch) != 0);
+#endif
+	if (!loaded)
+		loaded = (PCX_Load(filename, &w, &h, grpatch) != 0);
+	return loaded && grmip->grInfo.data && w == grmip->width && h == grmip->height;
+}
+
+static boolean PS3_LockModelPictures(const md2_t *md2, GLPatch_t *gpatch, GLPatch_t *blendgpatch)
+{
+	char blendname[sizeof (md2->filename) + 7];
+
+	strcpy(blendname, md2->filename);
+	FIL_ForceExtension(blendname, "_blend.png");
+	return PS3_ReloadModelPicture(md2->filename, gpatch) && PS3_ReloadModelPicture(blendname, blendgpatch);
+}
+
+static void HWR_GetBlendedTexture(const md2_t *md2, GLPatch_t *gpatch, GLPatch_t *blendgpatch, INT32 skinnum, const UINT8 *colormap, skincolors_t color)
+#else
 static void HWR_GetBlendedTexture(GLPatch_t *gpatch, GLPatch_t *blendgpatch, INT32 skinnum, const UINT8 *colormap, skincolors_t color)
+#endif
 {
 	// mostly copied from HWR_GetMappedPatch, hence the similarities and comment
 	GLMipmap_t *grmip, *newmip;
@@ -1043,7 +1079,11 @@ static void HWR_GetBlendedTexture(GLPatch_t *gpatch, GLPatch_t *blendgpatch, INT
 		grmip = grmip->nextcolormap;
 		if (grmip->colormap == colormap)
 		{
+#ifdef _PS3
+			if (grmip->downloaded) // purged pixels do not matter, the picture is in VRAM
+#else
 			if (grmip->downloaded && grmip->grInfo.data)
+#endif
 			{
 				HWD.pfnSetTexture(grmip); // found the colormap, set it to the correct texture
 				Z_ChangeTag(grmip->grInfo.data, PU_HWRCACHE_UNLOCKED);
@@ -1054,6 +1094,16 @@ static void HWR_GetBlendedTexture(GLPatch_t *gpatch, GLPatch_t *blendgpatch, INT
 
 	// If here, the blended texture has not been created
 	// So we create it
+
+#ifdef _PS3
+	if (!PS3_LockModelPictures(md2, gpatch, blendgpatch))
+	{
+		HWR_UnlockCachedPatch(gpatch);
+		HWR_UnlockCachedPatch(blendgpatch);
+		HWD.pfnSetTexture(gpatch->mipmap); // unblended
+		return;
+	}
+#endif
 
 	//BP: WARNING: don't free it manually without clearing the cache of harware renderer
 	//              (it have a liste of mipmap)
@@ -1066,11 +1116,71 @@ static void HWR_GetBlendedTexture(GLPatch_t *gpatch, GLPatch_t *blendgpatch, INT
 	newmip->colormap = colormap;
 
 	HWR_CreateBlendedTexture(gpatch, blendgpatch, newmip, skinnum, color);
+#ifdef _PS3
+	HWR_UnlockCachedPatch(gpatch);
+	HWR_UnlockCachedPatch(blendgpatch);
+#endif
 
 	HWD.pfnSetTexture(newmip);
 	Z_ChangeTag(newmip->grInfo.data, PU_HWRCACHE_UNLOCKED);
 }
 
+
+#ifdef _PS3
+// The model that HWR_DrawSprites picks for this sprite, or NULL if it draws the sprite. skin < 0: none.
+md2_t *HWR_ModelForPrecache(INT32 sprite, INT32 skin)
+{
+	md2_t *md2 = NULL;
+
+	if (!cv_grmdls.value)
+		return NULL;
+	if (skin >= 0)
+	{
+		md2 = &md2_playermodels[skin];
+		if ((md2->notfound || md2->scale < 0.0f) && cv_grfallbackplayermodel.value)
+			md2 = &md2_models[SPR_PLAY];
+	}
+	else
+		md2 = &md2_models[sprite];
+	return (md2->notfound || md2->scale < 0.0f || md2->error) ? NULL : md2;
+}
+
+// The loading half of HWR_DrawMD2, so that a first draw in a race does not read files.
+boolean HWR_PrecacheModel(md2_t *md2, INT32 skinnum, const UINT8 *colormap, skincolors_t color)
+{
+	GLPatch_t *gpatch, *blend;
+
+	if (!md2->model)
+	{
+		char filename[64];
+
+		snprintf(filename, sizeof filename, "mdls/%s", md2->filename);
+		md2->model = md2_readModel(filename);
+		if (!md2->model)
+		{
+			md2->error = true;
+			return false;
+		}
+		HWD.pfnCreateModelVBOs(md2->model);
+	}
+
+	gpatch = md2->grpatch;
+	if (!gpatch || ((!gpatch->mipmap->grInfo.format || !gpatch->mipmap->downloaded) && !gpatch->notfound))
+		md2_loadTexture(md2);
+	gpatch = md2->grpatch;
+	if (!gpatch || !gpatch->mipmap->grInfo.format)
+		return true;
+
+	blend = md2->blendgrpatch;
+	if (!blend || ((!blend->mipmap->grInfo.format || !blend->mipmap->downloaded) && !blend->notfound))
+		md2_loadBlendTexture(md2);
+	blend = md2->blendgrpatch;
+	if (color != SKINCOLOR_NONE && blend && blend->mipmap->grInfo.format
+		&& gpatch->width == blend->width && gpatch->height == blend->height)
+		HWR_GetBlendedTexture(md2, gpatch, blend, skinnum, colormap, color);
+	return true;
+}
+#endif
 
 // -----------------+
 // HWR_DrawMD2      : Draw MD2
@@ -1141,6 +1251,9 @@ void HWR_DrawMD2(gr_vissprite_t *spr)
 		spriteframe_t *sprframe;
 		float finalscale;
 		interpmobjstate_t interp;
+#ifdef _PS3
+		unsigned long long loadstart;
+#endif
 
 		if (R_UsingFrameInterpolation() && !paused)
 		{
@@ -1177,6 +1290,9 @@ void HWR_DrawMD2(gr_vissprite_t *spr)
 
 		if (md2->error)
 			return; // we already failed loading this before :(
+#ifdef _PS3
+		loadstart = PS3_Perf_LoadStart();
+#endif
 		if (!md2->model)
 		{
 			CONS_Debug(DBG_RENDER, "Loading model... (%s, %s)", sprnames[spr->mobj->sprite], md2->filename);
@@ -1237,7 +1353,11 @@ void HWR_DrawMD2(gr_vissprite_t *spr)
 					}
 					else skinnum = TC_DEFAULT;
 				}
+#ifdef _PS3
+				HWR_GetBlendedTexture(md2, gpatch, (GLPatch_t *)md2->blendgrpatch, skinnum, spr->colormap, (skincolors_t)spr->mobj->color);
+#else
 				HWR_GetBlendedTexture(gpatch, (GLPatch_t *)md2->blendgrpatch, skinnum, spr->colormap, (skincolors_t)spr->mobj->color);
+#endif
 			}
 			else
 			{
@@ -1251,6 +1371,9 @@ void HWR_DrawMD2(gr_vissprite_t *spr)
 			gpatch = W_CachePatchNum(spr->patchlumpnum, PU_CACHE);
 			HWR_GetMappedPatch(gpatch, spr->colormap);
 		}
+#ifdef _PS3
+		PS3_Perf_LoadEnd(loadstart, "model", md2->filename);
+#endif
 
 		if (spr->mobj->frame & FF_ANIMATE)
 		{

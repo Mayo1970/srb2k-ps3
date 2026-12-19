@@ -51,6 +51,135 @@
 
 #define ABS(x) ((x) < 0 ? -(x) : (x))
 
+#ifdef _PS3
+// The PPE has no GPR->FPR move: each int->float goes through the stack and stalls on the reload
+// (load-hit-store). Volatile keeps all stores ahead of the first reload, so the stall is paid about once.
+typedef volatile union { INT64 i; double d; } ps3_i2d_t;
+
+static inline double PS3_Fcfid(double bits)
+{
+	double r;
+	__asm__("fcfid %0,%1" : "=f"(r) : "f"(bits));
+	return r;
+}
+
+static inline void PS3_I2D4(INT32 a, INT32 b, INT32 c, INT32 d,
+	double *oa, double *ob, double *oc, double *od)
+{
+	ps3_i2d_t u[4];
+	u[0].i = a; u[1].i = b; u[2].i = c; u[3].i = d;
+	*oa = PS3_Fcfid(u[0].d); *ob = PS3_Fcfid(u[1].d);
+	*oc = PS3_Fcfid(u[2].d); *od = PS3_Fcfid(u[3].d);
+}
+
+static inline void PS3_I2D6(INT32 a, INT32 b, INT32 c, INT32 d, INT32 e, INT32 f,
+	double *oa, double *ob, double *oc, double *od, double *oe, double *of)
+{
+	ps3_i2d_t u[6];
+	u[0].i = a; u[1].i = b; u[2].i = c; u[3].i = d; u[4].i = e; u[5].i = f;
+	*oa = PS3_Fcfid(u[0].d); *ob = PS3_Fcfid(u[1].d); *oc = PS3_Fcfid(u[2].d);
+	*od = PS3_Fcfid(u[3].d); *oe = PS3_Fcfid(u[4].d); *of = PS3_Fcfid(u[5].d);
+}
+
+// Fixed-point endpoints of each static seg, filled once per level (polyobject segs move, so they are skipped).
+static fixed_t *ps3_segends = NULL;
+
+static UINT32 ps3_viewcount = 0; // views drawn; 0 is never a view
+static boolean ps3_sidecull = false; // skip sprites beside the view
+static float ps3_sidetan = 0.0f; // tangent of the half angle for that
+
+// A cheap stand-in for R_PointToAngleEx: the clipper only compares angles, so any measure in
+// the same order works. Quarter and half turns stay exact, which the back-side test needs.
+static inline angle_t PS3_PseudoAngle(float dx, float dy)
+{
+	float s;
+
+	if (dx == 0.0f && dy == 0.0f)
+		return 0;
+	s = dy / (fabsf(dx) + fabsf(dy));
+	if (dx >= 0.0f)
+		return (angle_t)(INT32)(s * 1073741824.0f);
+	return ANGLE_180 - (angle_t)(INT32)(s * 1073741824.0f);
+}
+
+static angle_t PS3_AngleToPseudo(angle_t angle)
+{
+	const angle_t fine = angle >> ANGLETOFINESHIFT;
+
+	return PS3_PseudoAngle(FIXED_TO_FLOAT(FINECOSINE(fine)), FIXED_TO_FLOAT(FINESINE(fine)));
+}
+
+// Half angle of the picture seen from above, 3 degrees wider: its corners reach furthest, at
+// atan(t / (cos p - s |sin p|)). Must match SetTransform; guess is used for steep pitches.
+static angle_t PS3_FrustumAngle(float fpov, angle_t guess)
+{
+	const double rad = M_PIl / 180.0;
+	double fov = fpov, aspect = 1.0, t, s, p, ahead, deg;
+
+	if (splitscreen == 1) // SetTransform's special_splitscreen
+	{
+		fov = atan(tan(fov * rad / 2.0) * 0.8) * 2.0 / rad;
+		aspect = 2.0;
+	}
+	if (fov <= 0.0 || fov >= 179.0 || atransform.scaley <= 0.0f)
+		return guess;
+	t = aspect * tan(fov * rad / 2.0);
+	s = tan(fov * rad / 2.0) / atransform.scaley;
+	p = (double)atransform.anglex; // 0 to 360
+	if (p > 180.0)
+		p -= 360.0;
+	p = fabs(p) * rad;
+	if (atransform.shearing) // the picture is shifted, not tilted
+		p = 0.0;
+	if (p > M_PIl / 2.0)
+		return guess;
+	ahead = cos(p) - s * sin(p);
+	if (ahead < 0.05)
+		return guess;
+	deg = atan2(t, ahead) / rad + 3.0;
+	if (deg >= 89.0)
+		return guess;
+	return (angle_t)(deg * (4294967296.0 / 360.0));
+}
+
+static inline UINT64 PS3_Mix(UINT64 h, UINT64 v)
+{
+	h = (h ^ v) * 0x9E3779B97F4A7C15ULL;
+	return h ^ (h >> 32);
+}
+
+static inline UINT64 PS3_MixSlope(UINT64 h, const pslope_t *slope)
+{
+	h = PS3_Mix(h, (UINT64)(size_t)slope);
+	if (slope && !(slope->flags & SL_NODYNAMIC))
+	{
+		h = PS3_Mix(h, ((UINT64)(UINT32)slope->o.x << 32) | (UINT32)slope->o.y);
+		h = PS3_Mix(h, ((UINT64)(UINT32)slope->o.z << 32) | (UINT32)slope->zdelta);
+		h = PS3_Mix(h, ((UINT64)(UINT32)slope->d.x << 32) | (UINT32)slope->d.y);
+	}
+	return h;
+}
+
+// Hash of everything R_Prep3DFloors makes a sector's light list from. Never 0.
+static UINT64 PS3_LightListSig(const sector_t *sec)
+{
+	const ffloor_t *rover;
+	UINT64 h = PS3_Mix(0xCBF29CE484222325ULL, (UINT32)sec->ceilingheight);
+
+	h = PS3_MixSlope(h, sec->c_slope);
+	h = PS3_Mix(h, (UINT64)(size_t)sec->extra_colormap);
+	for (rover = sec->ffloors; rover; rover = rover->next)
+	{
+		h = PS3_Mix(h, ((UINT64)(UINT32)rover->flags << 32) | (UINT32)sectors[rover->secnum].midmap);
+		h = PS3_Mix(h, ((UINT64)(UINT32)*rover->topheight << 32) | (UINT32)*rover->bottomheight);
+		h = PS3_Mix(h, (UINT64)(size_t)rover->toplightlevel);
+		h = PS3_MixSlope(h, *rover->t_slope);
+		h = PS3_MixSlope(h, *rover->b_slope);
+	}
+	return h ? h : 1;
+}
+#endif
+
 // ==========================================================================
 // the hardware driver object
 // ==========================================================================
@@ -285,7 +414,9 @@ void HWR_RenderPlane(extrasubsector_t *xsub, boolean isceiling, fixed_t fixedhei
 	float scrollx = 0.0f, scrolly = 0.0f;
 	angle_t angle = 0;
 	FSurfaceInfo    Surf;
+#ifndef _PS3
 	fixed_t tempxsow, tempytow;
+#endif
 #ifdef ESLOPE
 	pslope_t *slope = NULL;
 #endif
@@ -369,6 +500,84 @@ void HWR_RenderPlane(extrasubsector_t *xsub, boolean isceiling, fixed_t fixedhei
 			break;
 	}
 
+#ifdef _PS3
+	{
+		// Flat sizes are powers of two, so multiplying by the reciprocal gives the same result as dividing.
+		const float invflatsize = 1.0f / fflatsize;
+		float rcos = 1.0f, rsin = 0.0f;
+		double soz = 0.0, sox = 0.0, soy = 0.0, sdx = 0.0, sdy = 0.0, szd = 0.0;
+		INT32 xoffs = 0, yoffs = 0, fcos = 0, fsin = 0;
+		double dx, dy, dxo, dyo, dcos, dsin;
+
+		if (FOFsector != NULL)
+		{
+			xoffs = isceiling ? FOFsector->ceiling_xoffs : FOFsector->floor_xoffs;
+			yoffs = isceiling ? FOFsector->ceiling_yoffs : FOFsector->floor_yoffs;
+			angle = isceiling ? FOFsector->ceilingpic_angle : FOFsector->floorpic_angle;
+		}
+		else if (gr_frontsector)
+		{
+			xoffs = isceiling ? gr_frontsector->ceiling_xoffs : gr_frontsector->floor_xoffs;
+			yoffs = isceiling ? gr_frontsector->ceiling_yoffs : gr_frontsector->floor_yoffs;
+			angle = isceiling ? gr_frontsector->ceilingpic_angle : gr_frontsector->floorpic_angle;
+		}
+		if (angle)
+		{
+			angle = InvAngle(angle)>>ANGLETOFINESHIFT;
+			fcos = FINECOSINE(angle);
+			fsin = FINESINE(angle);
+		}
+		PS3_I2D6(((fixed_t)pv->x & (~flatflag)), ((fixed_t)pv->y & (~flatflag)), xoffs, yoffs, fcos, fsin,
+			&dx, &dy, &dxo, &dyo, &dcos, &dsin);
+		flatxref = (float)dx * invflatsize;
+		flatyref = (float)dy * invflatsize;
+		scrollx = (float)(dxo * (1.0/FRACUNIT)) * invflatsize;
+		scrolly = (float)(dyo * (1.0/FRACUNIT)) * invflatsize;
+		if (angle)
+		{
+			// Same rotation as the fixed-point path below, without the float/fixed round trips.
+			const float fx = flatxref, fy = flatyref;
+			rcos = (float)(dcos * (1.0/FRACUNIT));
+			rsin = (float)(dsin * (1.0/FRACUNIT));
+			flatxref = fx * rcos - fy * rsin;
+			flatyref = fx * rsin + fy * rcos;
+		}
+#ifdef ESLOPE
+		if (slope)
+		{
+			PS3_I2D6(slope->o.z, slope->o.x, slope->o.y, slope->d.x, slope->d.y, slope->zdelta,
+				&soz, &sox, &soy, &sdx, &sdy, &szd);
+			soz *= (1.0/FRACUNIT); sox *= (1.0/FRACUNIT); soy *= (1.0/FRACUNIT);
+			sdx *= (1.0/FRACUNIT); sdy *= (1.0/FRACUNIT); szd *= (1.0/FRACUNIT);
+		}
+#endif
+
+		v3d = planeVerts;
+		for (i = 0; i < nrPlaneVerts; i++,v3d++,pv++)
+		{
+			const float s0 = pv->x * invflatsize - flatxref + scrollx;
+			const float t0 = flatyref - pv->y * invflatsize + scrolly;
+			if (angle)
+			{
+				v3d->s = s0 * rcos - t0 * rsin;
+				v3d->t = s0 * rsin + t0 * rcos;
+			}
+			else
+			{
+				v3d->s = s0;
+				v3d->t = t0;
+			}
+			v3d->x = pv->x;
+			v3d->y = height;
+			v3d->z = pv->y;
+#ifdef ESLOPE
+			// P_GetZAt in floating point: the plane equation per vertex with no conversions.
+			if (slope)
+				v3d->y = (float)(soz + (((double)pv->x - sox) * sdx + ((double)pv->y - soy) * sdy) * szd);
+#endif
+		}
+	}
+#else
 	// reference point for flat texture coord for each vertex around the polygon
 	flatxref = (float)(((fixed_t)pv->x & (~flatflag)) / fflatsize);
 	flatyref = (float)(((fixed_t)pv->y & (~flatflag)) / fflatsize);
@@ -461,6 +670,7 @@ void HWR_RenderPlane(extrasubsector_t *xsub, boolean isceiling, fixed_t fixedhei
 		}
 #endif
 	}
+#endif // _PS3
 
 	HWR_Lighting(&Surf, lightlevel, planecolormap);
 
@@ -856,6 +1066,37 @@ void HWR_DrawSkyWall(FOutVector *wallVerts, FSurfaceInfo *Surf)
 // Anything between means the wall segment has been clipped with solidsegs,
 //  reducing wall overdraw to a minimum
 //
+#if defined(_PS3) && defined(ESLOPE)
+#define PS3_SEG_FLOATS
+// Seg heights are converted once per seg in one batch; see PS3_IntsToDoubles.
+#define PS3WF(v) f##v
+
+static inline fixed_t PS3_FixedTrunc(fixed_t f)
+{
+	return f >= 0 ? (f >> FRACBITS) : -((-f) >> FRACBITS);
+}
+
+static void PS3_FillSegEnds(void)
+{
+	size_t i;
+	if (!numsegs)
+		return;
+	Z_Malloc(numsegs * 4 * sizeof (fixed_t), PU_LEVEL, &ps3_segends);
+	for (i = 0; i < numsegs; i++)
+	{
+		const polyvertex_t *p1 = (const polyvertex_t *)segs[i].pv1;
+		const polyvertex_t *p2 = (const polyvertex_t *)segs[i].pv2;
+		fixed_t *e = &ps3_segends[i * 4];
+		e[0] = p1 ? FLOAT_TO_FIXED(p1->x) : 0;
+		e[1] = p1 ? FLOAT_TO_FIXED(p1->y) : 0;
+		e[2] = p2 ? FLOAT_TO_FIXED(p2->x) : 0;
+		e[3] = p2 ? FLOAT_TO_FIXED(p2->y) : 0;
+	}
+}
+#else
+#define PS3WF(v) FIXED_TO_FLOAT(v)
+#endif
+
 void HWR_ProcessSeg(void) // Sort of like GLWall::Process in GZDoom
 {
 	FOutVector wallVerts[4];
@@ -880,6 +1121,11 @@ void HWR_ProcessSeg(void) // Sort of like GLWall::Process in GZDoom
 	FUINT lightnum = 0; // shut up compiler
 	extracolormap_t *colormap;
 	FSurfaceInfo Surf;
+#ifdef PS3_SEG_FLOATS
+	double ps3d0, ps3d1, ps3d2, ps3d3, ps3hpeg, ps3unused;
+	float fworldtop, fworldbottom, fworldtopslope, fworldbottomslope;
+	float fworldhigh = 0.0f, fworldlow = 0.0f, fworldhighslope = 0.0f, fworldlowslope = 0.0f;
+#endif
 
 	gr_sidedef = gr_curline->sidedef;
 	gr_linedef = gr_curline->linedef;
@@ -890,10 +1136,25 @@ void HWR_ProcessSeg(void) // Sort of like GLWall::Process in GZDoom
 	ve.y = ((polyvertex_t *)gr_curline->pv2)->y;
 
 #ifdef ESLOPE
+#ifdef PS3_SEG_FLOATS
+	if (!ps3_segends)
+		PS3_FillSegEnds();
+	if (ps3_segends && gr_curline >= segs && gr_curline < segs + numsegs)
+	{
+		const fixed_t *e = &ps3_segends[(size_t)(gr_curline - segs) * 4];
+		v1x = e[0];
+		v1y = e[1];
+		v2x = e[2];
+		v2y = e[3];
+	}
+	else
+#endif
+	{
 	v1x = FLOAT_TO_FIXED(vs.x);
 	v1y = FLOAT_TO_FIXED(vs.y);
 	v2x = FLOAT_TO_FIXED(ve.x);
 	v2y = FLOAT_TO_FIXED(ve.y);
+	}
 #endif
 #ifdef ESLOPE
 
@@ -910,6 +1171,15 @@ void HWR_ProcessSeg(void) // Sort of like GLWall::Process in GZDoom
 	worldtop    = gr_frontsector->ceilingheight;
 	worldbottom = gr_frontsector->floorheight;
 #endif
+#ifdef PS3_SEG_FLOATS
+	PS3_I2D6(worldtop, worldtopslope, worldbottom, worldbottomslope,
+		gr_sidedef->textureoffset + gr_curline->offset, 0,
+		&ps3d0, &ps3d1, &ps3d2, &ps3d3, &ps3hpeg, &ps3unused);
+	fworldtop = (float)(ps3d0 * (1.0/FRACUNIT));
+	fworldtopslope = (float)(ps3d1 * (1.0/FRACUNIT));
+	fworldbottom = (float)(ps3d2 * (1.0/FRACUNIT));
+	fworldbottomslope = (float)(ps3d3 * (1.0/FRACUNIT));
+#endif
 
 	// remember vertices ordering
 	//  3--2
@@ -924,6 +1194,14 @@ void HWR_ProcessSeg(void) // Sort of like GLWall::Process in GZDoom
 	wallVerts[2].z = wallVerts[1].z = ve.y;
 
 	// x offset the texture
+#ifdef PS3_SEG_FLOATS
+	// Same float rounding as below: the int offset becomes a float before the add.
+	cliplow = (float)ps3hpeg;
+	cliphigh = cliplow + (gr_curline->flength*FRACUNIT);
+	// Upstream passes the float coordinates, truncated to whole units; derive those from the fixed values.
+	lightnum = HWR_CalcWallLight(gr_frontsector->lightlevel, PS3_FixedTrunc(v1x), PS3_FixedTrunc(v1y),
+		PS3_FixedTrunc(v2x), PS3_FixedTrunc(v2y));
+#else
 	{
 		fixed_t texturehpeg = gr_sidedef->textureoffset + gr_curline->offset;
 		cliplow = (float)texturehpeg;
@@ -931,6 +1209,7 @@ void HWR_ProcessSeg(void) // Sort of like GLWall::Process in GZDoom
 	}
 
 	lightnum = HWR_CalcWallLight(gr_frontsector->lightlevel, vs.x, vs.y, ve.x, ve.y);
+#endif
 	colormap = gr_frontsector->extra_colormap;
 
 	if (gr_frontsector)
@@ -948,6 +1227,13 @@ void HWR_ProcessSeg(void) // Sort of like GLWall::Process in GZDoom
 #else
 		worldhigh = gr_backsector->ceilingheight;
 		worldlow  = gr_backsector->floorheight;
+#endif
+#ifdef PS3_SEG_FLOATS
+		PS3_I2D4(worldhigh, worldhighslope, worldlow, worldlowslope, &ps3d0, &ps3d1, &ps3d2, &ps3d3);
+		fworldhigh = (float)(ps3d0 * (1.0/FRACUNIT));
+		fworldhighslope = (float)(ps3d1 * (1.0/FRACUNIT));
+		fworldlow = (float)(ps3d2 * (1.0/FRACUNIT));
+		fworldlowslope = (float)(ps3d3 * (1.0/FRACUNIT));
 #endif
 
 		// Sky culling
@@ -967,10 +1253,10 @@ void HWR_ProcessSeg(void) // Sort of like GLWall::Process in GZDoom
 					// Removing the second line above will render more rarely visible skywalls. Example: Cave garden ceiling in Dark race
 					{
 #ifdef ESLOPE
-						wallVerts[0].y = FIXED_TO_FLOAT(worldhigh);
-						wallVerts[1].y = FIXED_TO_FLOAT(worldhighslope);
+						wallVerts[0].y = PS3WF(worldhigh);
+						wallVerts[1].y = PS3WF(worldhighslope);
 #else
-						wallVerts[0].y = wallVerts[1].y = FIXED_TO_FLOAT(worldhigh);
+						wallVerts[0].y = wallVerts[1].y = PS3WF(worldhigh);
 #endif
 						HWR_DrawSkyWall(wallVerts, &Surf);
 					}
@@ -979,10 +1265,10 @@ void HWR_ProcessSeg(void) // Sort of like GLWall::Process in GZDoom
 				{
 					// Only the frontsector is sky, just draw a skywall from the front ceiling
 #ifdef ESLOPE
-					wallVerts[0].y = FIXED_TO_FLOAT(worldtop);
-					wallVerts[1].y = FIXED_TO_FLOAT(worldtopslope);
+					wallVerts[0].y = PS3WF(worldtop);
+					wallVerts[1].y = PS3WF(worldtopslope);
 #else
-					wallVerts[0].y = wallVerts[1].y = FIXED_TO_FLOAT(worldtop);
+					wallVerts[0].y = wallVerts[1].y = PS3WF(worldtop);
 #endif
 					HWR_DrawSkyWall(wallVerts, &Surf);
 				}
@@ -991,10 +1277,10 @@ void HWR_ProcessSeg(void) // Sort of like GLWall::Process in GZDoom
 			{
 				// Only the backsector is sky, just draw a skywall from the front ceiling
 #ifdef ESLOPE
-				wallVerts[0].y = FIXED_TO_FLOAT(worldtop);
-				wallVerts[1].y = FIXED_TO_FLOAT(worldtopslope);
+				wallVerts[0].y = PS3WF(worldtop);
+				wallVerts[1].y = PS3WF(worldtopslope);
 #else
-				wallVerts[0].y = wallVerts[1].y = FIXED_TO_FLOAT(worldtop);
+				wallVerts[0].y = wallVerts[1].y = PS3WF(worldtop);
 #endif
 				HWR_DrawSkyWall(wallVerts, &Surf);
 			}
@@ -1016,10 +1302,10 @@ void HWR_ProcessSeg(void) // Sort of like GLWall::Process in GZDoom
 					&& !(gr_sidedef->bottomtexture))
 					{
 #ifdef ESLOPE
-						wallVerts[3].y = FIXED_TO_FLOAT(worldlow);
-						wallVerts[2].y = FIXED_TO_FLOAT(worldlowslope);
+						wallVerts[3].y = PS3WF(worldlow);
+						wallVerts[2].y = PS3WF(worldlowslope);
 #else
-						wallVerts[3].y = wallVerts[2].y = FIXED_TO_FLOAT(worldlow);
+						wallVerts[3].y = wallVerts[2].y = PS3WF(worldlow);
 #endif
 
 						HWR_DrawSkyWall(wallVerts, &Surf);
@@ -1029,10 +1315,10 @@ void HWR_ProcessSeg(void) // Sort of like GLWall::Process in GZDoom
 				{
 					// Only the backsector has sky, just draw a skywall from the back floor
 #ifdef ESLOPE
-					wallVerts[3].y = FIXED_TO_FLOAT(worldbottom);
-					wallVerts[2].y = FIXED_TO_FLOAT(worldbottomslope);
+					wallVerts[3].y = PS3WF(worldbottom);
+					wallVerts[2].y = PS3WF(worldbottomslope);
 #else
-					wallVerts[3].y = wallVerts[2].y = FIXED_TO_FLOAT(worldbottom);
+					wallVerts[3].y = wallVerts[2].y = PS3WF(worldbottom);
 #endif
 
 					HWR_DrawSkyWall(wallVerts, &Surf);
@@ -1042,10 +1328,10 @@ void HWR_ProcessSeg(void) // Sort of like GLWall::Process in GZDoom
 			{
 				// Only the backsector has sky, just draw a skywall from the back floor if there's no bottomtexture
 #ifdef ESLOPE
-				wallVerts[3].y = FIXED_TO_FLOAT(worldlow);
-				wallVerts[2].y = FIXED_TO_FLOAT(worldlowslope);
+				wallVerts[3].y = PS3WF(worldlow);
+				wallVerts[2].y = PS3WF(worldlowslope);
 #else
-				wallVerts[3].y = wallVerts[2].y = FIXED_TO_FLOAT(worldlow);
+				wallVerts[3].y = wallVerts[2].y = PS3WF(worldlow);
 #endif
 
 				HWR_DrawSkyWall(wallVerts, &Surf);
@@ -1061,6 +1347,10 @@ void HWR_ProcessSeg(void) // Sort of like GLWall::Process in GZDoom
 			worldtop = worldhigh;
 #ifdef ESLOPE
 			worldtopslope = worldhighslope;
+#endif
+#ifdef PS3_SEG_FLOATS
+			fworldtop = fworldhigh;
+			fworldtopslope = fworldhighslope;
 #endif
 		}
 
@@ -1131,13 +1421,13 @@ void HWR_ProcessSeg(void) // Sort of like GLWall::Process in GZDoom
 
 			// set top/bottom coords
 #ifdef ESLOPE
-			wallVerts[3].y = FIXED_TO_FLOAT(worldtop);
-			wallVerts[0].y = FIXED_TO_FLOAT(worldhigh);
-			wallVerts[2].y = FIXED_TO_FLOAT(worldtopslope);
-			wallVerts[1].y = FIXED_TO_FLOAT(worldhighslope);
+			wallVerts[3].y = PS3WF(worldtop);
+			wallVerts[0].y = PS3WF(worldhigh);
+			wallVerts[2].y = PS3WF(worldtopslope);
+			wallVerts[1].y = PS3WF(worldhighslope);
 #else
-			wallVerts[2].y = wallVerts[3].y = FIXED_TO_FLOAT(worldtop);
-			wallVerts[0].y = wallVerts[1].y = FIXED_TO_FLOAT(worldhigh);
+			wallVerts[2].y = wallVerts[3].y = PS3WF(worldtop);
+			wallVerts[0].y = wallVerts[1].y = PS3WF(worldhigh);
 #endif
 
 			if (gr_frontsector->numlights)
@@ -1213,13 +1503,13 @@ void HWR_ProcessSeg(void) // Sort of like GLWall::Process in GZDoom
 
 			// set top/bottom coords
 #ifdef ESLOPE
-			wallVerts[3].y = FIXED_TO_FLOAT(worldlow);
-			wallVerts[0].y = FIXED_TO_FLOAT(worldbottom);
-			wallVerts[2].y = FIXED_TO_FLOAT(worldlowslope);
-			wallVerts[1].y = FIXED_TO_FLOAT(worldbottomslope);
+			wallVerts[3].y = PS3WF(worldlow);
+			wallVerts[0].y = PS3WF(worldbottom);
+			wallVerts[2].y = PS3WF(worldlowslope);
+			wallVerts[1].y = PS3WF(worldbottomslope);
 #else
-			wallVerts[2].y = wallVerts[3].y = FIXED_TO_FLOAT(worldlow);
-			wallVerts[0].y = wallVerts[1].y = FIXED_TO_FLOAT(worldbottom);
+			wallVerts[2].y = wallVerts[3].y = PS3WF(worldlow);
+			wallVerts[0].y = wallVerts[1].y = PS3WF(worldbottom);
 #endif
 
 			if (gr_frontsector->numlights)
@@ -1544,14 +1834,14 @@ void HWR_ProcessSeg(void) // Sort of like GLWall::Process in GZDoom
 			}
 #ifdef ESLOPE
 			//Set textures properly on single sided walls that are sloped
-			wallVerts[3].y = FIXED_TO_FLOAT(worldtop);
-			wallVerts[0].y = FIXED_TO_FLOAT(worldbottom);
-			wallVerts[2].y = FIXED_TO_FLOAT(worldtopslope);
-			wallVerts[1].y = FIXED_TO_FLOAT(worldbottomslope);
+			wallVerts[3].y = PS3WF(worldtop);
+			wallVerts[0].y = PS3WF(worldbottom);
+			wallVerts[2].y = PS3WF(worldtopslope);
+			wallVerts[1].y = PS3WF(worldbottomslope);
 #else
 			// set top/bottom coords
-			wallVerts[2].y = wallVerts[3].y = FIXED_TO_FLOAT(worldtop);
-			wallVerts[0].y = wallVerts[1].y = FIXED_TO_FLOAT(worldbottom);
+			wallVerts[2].y = wallVerts[3].y = PS3WF(worldtop);
+			wallVerts[0].y = wallVerts[1].y = PS3WF(worldbottom);
 #endif
 
 			if (gr_frontsector->numlights)
@@ -1569,14 +1859,14 @@ void HWR_ProcessSeg(void) // Sort of like GLWall::Process in GZDoom
 		{
 #ifdef ESLOPE
 			//Set textures properly on single sided walls that are sloped
-			wallVerts[3].y = FIXED_TO_FLOAT(worldtop);
-			wallVerts[0].y = FIXED_TO_FLOAT(worldbottom);
-			wallVerts[2].y = FIXED_TO_FLOAT(worldtopslope);
-			wallVerts[1].y = FIXED_TO_FLOAT(worldbottomslope);
+			wallVerts[3].y = PS3WF(worldtop);
+			wallVerts[0].y = PS3WF(worldbottom);
+			wallVerts[2].y = PS3WF(worldtopslope);
+			wallVerts[1].y = PS3WF(worldbottomslope);
 #else
 			// set top/bottom coords
-			wallVerts[2].y = wallVerts[3].y = FIXED_TO_FLOAT(worldtop);
-			wallVerts[0].y = wallVerts[1].y = FIXED_TO_FLOAT(worldbottom);
+			wallVerts[2].y = wallVerts[3].y = PS3WF(worldtop);
+			wallVerts[0].y = wallVerts[1].y = PS3WF(worldbottom);
 #endif
 
 			// When there's no midtexture, draw a skywall to prevent rendering behind it
@@ -1592,20 +1882,20 @@ void HWR_ProcessSeg(void) // Sort of like GLWall::Process in GZDoom
 			{
 				wallVerts[3].y = wallVerts[2].y = FIXED_TO_FLOAT(INT32_MAX);
 #ifdef ESLOPE
-				wallVerts[0].y = FIXED_TO_FLOAT(worldtop);
-				wallVerts[1].y = FIXED_TO_FLOAT(worldtopslope);
+				wallVerts[0].y = PS3WF(worldtop);
+				wallVerts[1].y = PS3WF(worldtopslope);
 #else
-				wallVerts[0].y = wallVerts[1].y = FIXED_TO_FLOAT(worldtop);
+				wallVerts[0].y = wallVerts[1].y = PS3WF(worldtop);
 #endif
 				HWR_DrawSkyWall(wallVerts, &Surf);
 			}
 			if (gr_frontsector->floorpic == skyflatnum)
 			{
 #ifdef ESLOPE
-				wallVerts[3].y = FIXED_TO_FLOAT(worldbottom);
-				wallVerts[2].y = FIXED_TO_FLOAT(worldbottomslope);
+				wallVerts[3].y = PS3WF(worldbottom);
+				wallVerts[2].y = PS3WF(worldbottomslope);
 #else
-				wallVerts[3].y = wallVerts[2].y = FIXED_TO_FLOAT(worldbottom);
+				wallVerts[3].y = wallVerts[2].y = PS3WF(worldbottom);
 #endif
 				wallVerts[0].y = wallVerts[1].y = FIXED_TO_FLOAT(INT32_MIN);
 
@@ -2011,12 +2301,18 @@ void HWR_AddLine(seg_t *line)
 	angle_t angle1, angle2;
 #ifdef _PS3
 	boolean visible;
+	static float lastx, lasty, lastviewx, lastviewy;
+	static angle_t lastangle;
+	static boolean lastknown = false;
+	float p1x, p1y, p2x, p2y;
 #endif
 
 	// SoM: Backsector needs to be run through R_FakeFlat
 	static sector_t tempsec;
 
+#ifndef _PS3
 	fixed_t v1x, v1y, v2x, v2y; // the seg's vertexes as fixed_t
+#endif
 #ifdef POLYOBJECTS
 	if (line->polyseg && !(line->polyseg->flags & POF_RENDERSIDES))
 		return;
@@ -2024,6 +2320,35 @@ void HWR_AddLine(seg_t *line)
 
 	gr_curline = line;
 
+#ifdef _PS3
+	p1x = ((polyvertex_t *)gr_curline->pv1)->x;
+	p1y = ((polyvertex_t *)gr_curline->pv1)->y;
+	p2x = ((polyvertex_t *)gr_curline->pv2)->x;
+	p2y = ((polyvertex_t *)gr_curline->pv2)->y;
+
+	// Back sides turned away by more than about 0.1 degree go without a divide.
+	// Nearer to edge-on, the angles below decide.
+	{
+		const float x1 = p1x - gr_viewx, y1 = p1y - gr_viewy;
+		const float x2 = p2x - gr_viewx, y2 = p2y - gr_viewy;
+
+		if (x1 * y2 - y1 * x2 > 0.002f * (fabsf(x1) + fabsf(y1)) * (fabsf(x2) + fabsf(y2)))
+			return;
+	}
+
+	// A seg often starts where the one before it ended.
+	if (lastknown && p1x == lastx && p1y == lasty && gr_viewx == lastviewx && gr_viewy == lastviewy)
+		angle1 = lastangle;
+	else
+		angle1 = PS3_PseudoAngle(p1x - gr_viewx, p1y - gr_viewy);
+	angle2 = PS3_PseudoAngle(p2x - gr_viewx, p2y - gr_viewy);
+	lastx = p2x;
+	lasty = p2y;
+	lastviewx = gr_viewx;
+	lastviewy = gr_viewy;
+	lastangle = angle2;
+	lastknown = true;
+#else
 	v1x = FLOAT_TO_FIXED(((polyvertex_t *)gr_curline->pv1)->x);
 	v1y = FLOAT_TO_FIXED(((polyvertex_t *)gr_curline->pv1)->y);
 	v2x = FLOAT_TO_FIXED(((polyvertex_t *)gr_curline->pv2)->x);
@@ -2032,6 +2357,7 @@ void HWR_AddLine(seg_t *line)
 	// OPTIMIZE: quickly reject orthogonal back sides.
 	angle1 = R_PointToAngleEx(viewx, viewy, v1x, v1y);
 	angle2 = R_PointToAngleEx(viewx, viewy, v2x, v2y);
+#endif
 
 	 // PrBoom: Back side, i.e. backface culling - read: endAngle >= startAngle!
 	if (angle2 - angle1 < ANGLE_180)
@@ -2107,6 +2433,9 @@ boolean HWR_CheckBBox(fixed_t *bspcoord)
 	INT32 boxpos;
 	fixed_t px1, py1, px2, py2;
 	angle_t angle1, angle2;
+#ifdef _PS3
+	double dx1, dy1, dx2, dy2;
+#endif
 
 	// Find the corners of the box
 	// that define the edges from current viewpoint.
@@ -2132,8 +2461,14 @@ boolean HWR_CheckBBox(fixed_t *bspcoord)
 	px2 = bspcoord[checkcoord[boxpos][2]];
 	py2 = bspcoord[checkcoord[boxpos][3]];
 
+#ifdef _PS3
+	PS3_I2D4(px1, py1, px2, py2, &dx1, &dy1, &dx2, &dy2);
+	angle1 = PS3_PseudoAngle((float)(dx1 * (1.0/FRACUNIT)) - gr_viewx, (float)(dy1 * (1.0/FRACUNIT)) - gr_viewy);
+	angle2 = PS3_PseudoAngle((float)(dx2 * (1.0/FRACUNIT)) - gr_viewx, (float)(dy2 * (1.0/FRACUNIT)) - gr_viewy);
+#else
 	angle1 = R_PointToAngleEx(viewx, viewy, px1, py1);
 	angle2 = R_PointToAngleEx(viewx, viewy, px2, py2);
+#endif
 	return gld_clipper_SafeCheckRange(angle2, angle1);
 }
 
@@ -2523,6 +2858,32 @@ void HWR_Subsector(size_t num)
 			}
 		}
 
+#ifdef _PS3
+		// The control sectors' "moved" is never cleared, so the list was rebuilt for every subsector.
+		// Now only when its inputs differ, checked once a view (not for R_FakeFlat's shared copy).
+		if (anyMoved == true && gr_frontsector == sub->sector)
+		{
+			sector_t *sec = sub->sector;
+
+			if (sec->ps3lightview != ps3_viewcount)
+			{
+				const UINT64 sig = PS3_LightListSig(sec);
+
+				sec->ps3lightview = ps3_viewcount;
+				if (sec->lightlist && sec->numlights && sec->ps3lightsig == sig)
+					anyMoved = sec->moved = false;
+				else
+					sec->ps3lightsig = sig;
+			}
+			else
+				anyMoved = false;
+		}
+		else if (anyMoved == true)
+		{
+			sub->sector->ps3lightsig = 0; // the list below is made from the copy
+			sub->sector->ps3lightview = 0;
+		}
+#endif
 		if (anyMoved == true)
 		{
 			gr_frontsector->numlights = sub->sector->numlights = 0;
@@ -2989,6 +3350,10 @@ static boolean HWR_DoCulling(line_t *cullheight, line_t *viewcullheight, float v
 	return false;
 }
 
+#ifdef _PS3
+static boolean ps3_sprnoshadow = false;
+#endif
+
 static void HWR_DrawSpriteShadow(gr_vissprite_t *spr, GLPatch_t *gpatch, float this_scale)
 {
 	FOutVector swallVerts[4];
@@ -3170,7 +3535,11 @@ static void HWR_RotateSpritePolyToAim(gr_vissprite_t *spr, FOutVector *wallVerts
 			}
 		}
 
+#ifdef _PS3
+		if (!spr->precip && P_MobjFlip(spr->mobj) == -1) // a drop has no eflags to read
+#else
 		if (P_MobjFlip(spr->mobj) == -1)
+#endif
 		{
 			basey = FIXED_TO_FLOAT(interp.z + spr->mobj->height);
 		}
@@ -3255,6 +3624,9 @@ static void HWR_SplitSprite(gr_vissprite_t *spr)
 
 	// Draw shadow BEFORE sprite
 	if (cv_shadow.value // Shadows enabled
+#ifdef _PS3
+		&& !ps3_sprnoshadow // already drawn by the batched-sprite pass
+#endif
 		&& (spr->mobj->flags & (MF_SCENERY|MF_SPAWNCEILING|MF_NOGRAVITY)) != (MF_SCENERY|MF_SPAWNCEILING|MF_NOGRAVITY) // Ceiling scenery have no shadow.
 		&& !(spr->mobj->flags2 & MF2_DEBRIS) // Debris have no corona or shadow.
 		&& (spr->mobj->z >= spr->mobj->floorz)) // Without this, your shadow shows on the floor, even after you die and fall through the ground.
@@ -3678,6 +4050,9 @@ static void HWR_DrawSprite(gr_vissprite_t *spr)
 
 	// Draw shadow BEFORE sprite
 	if (cv_shadow.value // Shadows enabled
+#ifdef _PS3
+		&& !ps3_sprnoshadow // already drawn by the batched-sprite pass
+#endif
 		&& (spr->mobj->flags & (MF_SCENERY|MF_SPAWNCEILING|MF_NOGRAVITY)) != (MF_SCENERY|MF_SPAWNCEILING|MF_NOGRAVITY) // Ceiling scenery have no shadow.
 		&& !(spr->mobj->flags2 & MF2_DEBRIS) // Debris have no corona or shadow.
 		&& (spr->mobj->z >= spr->mobj->floorz)) // Without this, your shadow shows on the floor, even after you die and fall through the ground.
@@ -3857,12 +4232,16 @@ static inline void HWR_DrawPrecipitationSprite(gr_vissprite_t *spr)
 #endif
 	}
 
+#ifdef _PS3
+	if (spr->mobj->frame & FF_TRANSMASK) // a precipmobj_t has no flags2 to read
+#else
 	if (spr->mobj->flags2 & MF2_SHADOW)
 	{
 		Surf.PolyColor.s.alpha = 0x40;
 		blend = PF_Translucent;
 	}
 	else if (spr->mobj->frame & FF_TRANSMASK)
+#endif
 		blend = HWR_TranstableToAlpha((spr->mobj->frame & FF_TRANSMASK)>>FF_TRANSSHIFT, &Surf);
 	else
 	{
@@ -3878,11 +4257,127 @@ static inline void HWR_DrawPrecipitationSprite(gr_vissprite_t *spr)
 	HWD.pfnDrawPolygon(&Surf, wallVerts, 4, blend|PF_Modulated);
 }
 
+#ifdef _PS3
+#define PS3_PRECIPRUN 512
+void PS3_DrawQuads(FSurfaceInfo *pSurf, const FOutVector *verts, UINT32 numquads, FBITFIELD PolyFlags); // r_opengl.c
+
+typedef struct
+{
+	lumpnum_t lump;
+	UINT32 trans;
+	const UINT8 *map;
+	extracolormap_t *colormap;
+	UINT8 light;
+	boolean done;
+} ps3_precipkey_t;
+
+// Draws a run of translucent drops with one draw per picture, light and alpha. They write no depth,
+// so only the order between overlapping drops can differ.
+static void PS3_DrawPrecipRun(gr_vissprite_t **list, UINT32 n)
+{
+	static ps3_precipkey_t keys[PS3_PRECIPRUN];
+	static FOutVector verts[PS3_PRECIPRUN * 4];
+	const boolean billboard = cv_grspritebillboarding.value;
+	const float tiltx = billboard ? gr_viewludcos * gr_viewcos : 0.0f;
+	const float tiltz = billboard ? gr_viewludcos * gr_viewsin : 0.0f;
+	const float tilty = billboard ? gr_viewludsin : 1.0f;
+	UINT32 i, j;
+
+	for (i = 0; i < n; i++)
+	{
+		const mobj_t *mobj = list[i]->mobj;
+		ps3_precipkey_t *key = &keys[i];
+		sector_t *sector;
+		INT32 light = 255;
+
+		key->done = !mobj->subsector;
+		if (key->done)
+			continue;
+		sector = mobj->subsector->sector;
+		key->colormap = sector->extra_colormap;
+		if (sector->numlights)
+		{
+			const lightlist_t *entry = &sector->lightlist[R_GetPlaneLight(sector, mobj->z + mobj->height, false)];
+			light = *entry->lightlevel;
+			if (entry->extra_colormap)
+				key->colormap = entry->extra_colormap;
+		}
+		else
+			light = sector->lightlevel;
+		if ((mobj->frame & FF_FULLBRIGHT) || light > 255)
+			light = 255;
+		key->light = (UINT8)light;
+		key->lump = list[i]->patchlumpnum;
+		key->trans = mobj->frame & FF_TRANSMASK;
+		key->map = list[i]->colormap;
+	}
+
+	for (i = 0; i < n; i++)
+	{
+		const ps3_precipkey_t *key = &keys[i];
+		GLPatch_t *gpatch;
+		FSurfaceInfo Surf;
+		FBITFIELD blend;
+		FOutVector *v = verts;
+		float height;
+
+		if (key->done)
+			continue;
+		gpatch = W_CachePatchNum(key->lump, PU_CACHE);
+		height = SHORT(gpatch->height);
+
+		for (j = i; j < n; j++)
+		{
+			const gr_vissprite_t *spr = list[j];
+			float top, low;
+
+			if (keys[j].done || keys[j].lump != key->lump || keys[j].trans != key->trans
+				|| keys[j].light != key->light || keys[j].colormap != key->colormap || keys[j].map != key->map)
+				continue;
+			if (j != i)
+				keys[j].done = true;
+
+			top = spr->ty - spr->basey;
+			low = top - height;
+			v[0].x = spr->x1 + low * tiltx;
+			v[1].x = spr->x2 + low * tiltx;
+			v[2].x = spr->x2 + top * tiltx;
+			v[3].x = spr->x1 + top * tiltx;
+			v[0].z = spr->z1 + low * tiltz;
+			v[1].z = spr->z2 + low * tiltz;
+			v[2].z = spr->z2 + top * tiltz;
+			v[3].z = spr->z1 + top * tiltz;
+			v[0].y = v[1].y = low * tilty + spr->basey;
+			v[2].y = v[3].y = top * tilty + spr->basey;
+			v[0].s = v[3].s = 0.0f;
+			v[1].s = v[2].s = gpatch->max_s;
+			v[2].t = v[3].t = 0.0f;
+			v[0].t = v[1].t = gpatch->max_t;
+			v += 4;
+		}
+
+		HWR_GetMappedPatch(gpatch, key->map);
+		HWR_Lighting(&Surf, key->light, key->colormap);
+		blend = HWR_TranstableToAlpha(key->trans>>FF_TRANSSHIFT, &Surf);
+		HWD.pfnSetShader(3);	// sprite shader
+		PS3_DrawQuads(&Surf, verts, (UINT32)(v - verts) / 4, blend|PF_Modulated);
+	}
+}
+#endif
+
 // --------------------------------------------------------------------------
 // Sort vissprites by distance
 // --------------------------------------------------------------------------
 
 gr_vissprite_t* gr_vsprorder[MAXVISSPRITES];
+
+#ifdef _PS3
+// These sprites sort last. A precipmobj_t has no flags2: reading it there is past the end of the drop.
+static inline boolean PS3_SpriteIsTransparent(const gr_vissprite_t *spr)
+{
+	return (spr->mobj->frame & FF_TRANSMASK) || (!spr->precip && (spr->mobj->flags2 & MF2_SHADOW));
+}
+#endif
 
 // For more correct transparency the transparent sprites would need to be
 // sorted and drawn together with transparent surfaces.
@@ -3896,8 +4391,13 @@ static int CompareVisSprites(const void *p1, const void *p2)
 	// make transparent sprites last
 	// "boolean to int"
 	
+#ifdef _PS3
+	int transparency1 = PS3_SpriteIsTransparent(spr1);
+	int transparency2 = PS3_SpriteIsTransparent(spr2);
+#else
 	int transparency1 = (spr1->mobj->flags2 & MF2_SHADOW) || (spr1->mobj->frame & FF_TRANSMASK);
 	int transparency2 = (spr2->mobj->flags2 & MF2_SHADOW) || (spr2->mobj->frame & FF_TRANSMASK);
+#endif
 	idiff = transparency1 - transparency2;
 	if (idiff != 0) return idiff;
 
@@ -4084,6 +4584,40 @@ static int CompareDrawNodePlanes(const void *p1, const void *p2)
 	return ABS(sortnode[n2].plane->fixedheight - viewz) - ABS(sortnode[n1].plane->fixedheight - viewz);
 }
 
+#ifdef _PS3
+// Counts why neighbours in the sorted node list cannot share one draw.
+static void PS3_CountNodeChanges(UINT32 count)
+{
+	UINT32 i, planes = 0, kind = 0, tex = 0, light = 0;
+
+	for (i = 0; i < count; i++)
+	{
+		const gr_drawnode_t *n = &sortnode[sortindex[i]];
+		const gr_drawnode_t *o = i ? &sortnode[sortindex[i-1]] : n;
+
+		if (n->plane)
+			planes++;
+		if (!n->plane != !o->plane || !n->wall != !o->wall
+			|| (n->plane && n->plane->blend != o->plane->blend)
+			|| (n->wall && n->wall->blend != o->wall->blend))
+			kind++;
+		else if ((n->plane && n->plane->lumpnum != o->plane->lumpnum)
+			|| (n->wall && n->wall->texnum != o->wall->texnum))
+			tex++;
+		else if ((n->plane && (n->plane->lightlevel != o->plane->lightlevel || n->plane->alpha != o->plane->alpha
+				|| n->plane->planecolormap != o->plane->planecolormap))
+			|| (n->wall && (n->wall->lightlevel != o->wall->lightlevel || n->wall->wallcolormap != o->wall->wallcolormap
+				|| n->wall->Surf.PolyColor.s.alpha != o->wall->Surf.PolyColor.s.alpha)))
+			light++;
+	}
+	PS3_Perf_Count(PS3_PERF_CNT_NODES, count);
+	PS3_Perf_Count(PS3_PERF_CNT_NODEPLANES, planes);
+	PS3_Perf_Count(PS3_PERF_CNT_NODEKIND, kind);
+	PS3_Perf_Count(PS3_PERF_CNT_NODETEX, tex);
+	PS3_Perf_Count(PS3_PERF_CNT_NODELIGHT, light);
+}
+#endif
+
 // HWR_RenderDrawNodes
 // Creates, sorts and renders a list of drawnodes for the current frame.
 void HWR_RenderDrawNodes(void)
@@ -4166,6 +4700,10 @@ void HWR_RenderDrawNodes(void)
 	// Okay! Let's draw it all! Woo!
 	HWD.pfnSetTransform(&atransform);
 	HWD.pfnSetShader(0);
+#ifdef _PS3
+	if (ps3_perf_on)
+		PS3_CountNodeChanges(p);
+#endif
 
 	for (i = 0; i < p; i++)
 	{
@@ -4210,16 +4748,112 @@ void HWR_RenderDrawNodes(void)
 // --------------------------------------------------------------------------
 //  Draw all vissprites
 // --------------------------------------------------------------------------
+#ifdef _PS3
+// Same choice as the loop in HWR_DrawSprites.
+static boolean PS3_SpriteUsesModel(const gr_vissprite_t *spr)
+{
+	if (spr->mobj && spr->mobj->skin && spr->mobj->sprite == SPR_PLAY)
+		return !(!cv_grmdls.value || ((md2_playermodels[(skin_t*)spr->mobj->skin-skins].notfound || md2_playermodels[(skin_t*)spr->mobj->skin-skins].scale < 0.0f) && ((!cv_grfallbackplayermodel.value) || md2_models[SPR_PLAY].notfound || md2_models[SPR_PLAY].scale < 0.0f)) || spr->mobj->state == &states[S_PLAY_SIGN]);
+	return !(!cv_grmdls.value || md2_models[spr->mobj->sprite].notfound || md2_models[spr->mobj->sprite].scale < 0.0f);
+}
+
+// The shadow part of HWR_DrawSprite/HWR_SplitSprite, for sprites whose quads go to a batch.
+static void PS3_DrawSpriteShadowOnly(gr_vissprite_t *spr)
+{
+	float this_scale;
+	GLPatch_t *gpatch;
+
+	if (!spr->mobj || !spr->mobj->subsector)
+		return;
+	if (!((spr->mobj->flags & (MF_SCENERY|MF_SPAWNCEILING|MF_NOGRAVITY)) != (MF_SCENERY|MF_SPAWNCEILING|MF_NOGRAVITY)
+		&& !(spr->mobj->flags2 & MF2_DEBRIS)
+		&& (spr->mobj->z >= spr->mobj->floorz)))
+		return;
+	this_scale = FIXED_TO_FLOAT(spr->mobj->scale);
+	if (spr->mobj->skin && ((skin_t *)spr->mobj->skin)->flags & SF_HIRES)
+		this_scale = this_scale * FIXED_TO_FLOAT(((skin_t *)spr->mobj->skin)->highresscale);
+	gpatch = W_CachePatchNum(spr->patchlumpnum, PU_CACHE);
+	HWR_GetMappedPatch(gpatch, spr->colormap);
+	PS3_Perf_Begin(PS3_PERF_SHADOW);
+	HWR_DrawSpriteShadow(spr, gpatch, this_scale);
+	PS3_Perf_End(PS3_PERF_SHADOW);
+}
+#endif
+
+#ifdef _PS3
+// Draws the batched opaque sprites, then the opaque models. SetTexture binds nothing while a batch
+// collects, so a model drawn in between had the texture of the last real draw.
+static void PS3_EndSpriteBatch(UINT32 opaque)
+{
+	UINT32 i;
+	int dummy = 0;
+
+	HWD.pfnRenderBatches(&dummy, &dummy, &dummy, &dummy, &dummy, &dummy, &dummy);
+	ps3_sprnoshadow = false;
+	for (i = 0; i < opaque; i++)
+	{
+		gr_vissprite_t *spr = gr_vsprorder[i];
+		if (spr->precip || !PS3_SpriteUsesModel(spr))
+			continue;
+		PS3_Perf_Begin(PS3_PERF_SPR_MD2);
+		HWR_DrawMD2(spr);
+		PS3_Perf_End(PS3_PERF_SPR_MD2);
+	}
+}
+#endif
+
 void HWR_DrawSprites(void)
 {
 	UINT32 i;
+#ifdef _PS3
+	// Opaque sprites come first in gr_vsprorder and write depth, so their quads can go through one
+	// batch. Each shadow is drawn before its sprite as before; the transparent ones follow the batch.
+	UINT32 opaque = 0;
+	if (cv_ps3sprbatch.value && cv_grbatching.value)
+	{
+		while (opaque < gr_visspritecount && gr_vsprorder[opaque]->mobj
+			&& !PS3_SpriteIsTransparent(gr_vsprorder[opaque]))
+			opaque++;
+	}
+	if (opaque)
+	{
+		if (cv_shadow.value)
+		{
+			for (i = 0; i < opaque; i++)
+			{
+				gr_vissprite_t *spr = gr_vsprorder[i];
+				if (!spr->precip && !PS3_SpriteUsesModel(spr))
+					PS3_DrawSpriteShadowOnly(spr);
+			}
+		}
+		ps3_sprnoshadow = true;
+		HWD.pfnStartBatching();
+	}
+#endif
 	for (i = 0; i < gr_visspritecount; i++)
 	{
 		gr_vissprite_t *spr = gr_vsprorder[i];
+#ifdef _PS3
+		if (opaque && i == opaque)
+			PS3_EndSpriteBatch(opaque);
+		if (i < opaque && !spr->precip && PS3_SpriteUsesModel(spr))
+			continue; // drawn by PS3_EndSpriteBatch
+#endif
 		if (spr->precip)
 		{
 #ifdef _PS3
 			PS3_Perf_Begin(PS3_PERF_SPR_PRECIP);
+			if (i >= opaque && (spr->mobj->frame & FF_TRANSMASK))
+			{
+				UINT32 run = 1;
+				while (run < PS3_PRECIPRUN && i + run < gr_visspritecount && gr_vsprorder[i + run]->precip
+					&& (gr_vsprorder[i + run]->mobj->frame & FF_TRANSMASK))
+					run++;
+				PS3_DrawPrecipRun(&gr_vsprorder[i], run);
+				PS3_Perf_Count(PS3_PERF_CNT_DROPS, run);
+				i += run - 1;
+			}
+			else
 #endif
 			HWR_DrawPrecipitationSprite(spr);
 #ifdef _PS3
@@ -4275,6 +4909,10 @@ void HWR_DrawSprites(void)
 				}
 			}
 	}
+#ifdef _PS3
+	if (opaque && opaque == gr_visspritecount)
+		PS3_EndSpriteBatch(opaque);
+#endif
 }
 
 // --------------------------------------------------------------------------
@@ -4284,7 +4922,9 @@ void HWR_DrawSprites(void)
 void HWR_AddSprites(sector_t *sec)
 {
 	mobj_t *thing;
+#ifndef _PS3
 	precipmobj_t *precipthing;
+#endif
 	fixed_t approx_dist, limit_dist;
 
 	INT32 splitflags;
@@ -4387,6 +5027,7 @@ void HWR_AddSprites(sector_t *sec)
 		}
 	}
 
+#ifndef _PS3 // the drops are added after the BSP walk (PS3_AddPrecipitationNear)
 	// No to infinite precipitation draw distance.
 	if ((limit_dist = (fixed_t)cv_drawdist_precip.value << FRACBITS))
 	{
@@ -4403,7 +5044,66 @@ void HWR_AddSprites(sector_t *sec)
 			HWR_ProjectPrecipitationSprite(precipthing);
 		}
 	}
+#endif
 }
+
+#ifdef _PS3
+// Same answer as P_AproxDistance(dx, dy) <= limit, which costs two 64-bit divides: that distance
+// is never under the longer side, nor over the longer side + half the shorter + 1/256.
+static boolean PS3_PrecipInReach(fixed_t dx, fixed_t dy, fixed_t limit)
+{
+	if (dx != INT32_MIN && dy != INT32_MIN)
+	{
+		UINT32 lng = (UINT32)abs(dx), shrt = (UINT32)abs(dy);
+
+		if (lng < shrt)
+		{
+			const UINT32 swap = lng;
+			lng = shrt;
+			shrt = swap;
+		}
+		if (lng > (UINT32)limit)
+			return false;
+		if (lng + (shrt >> 1) + (lng >> 8) <= (UINT32)limit)
+			return true;
+	}
+	return P_AproxDistance(dx, dy) <= limit;
+}
+
+static void PS3_AddPrecipitationChain(precipmobj_t *drop, fixed_t limit)
+{
+	for (; drop; drop = drop->bnext)
+	{
+		// Only sectors that this view's BSP walk reached (see HWR_AddSprites).
+		if (drop->subsector->sector->validcount != validcount || (drop->precipflags & PCF_INVISIBLE))
+			continue;
+		if (PS3_PrecipInReach(viewx - drop->x, viewy - drop->y, limit))
+			HWR_ProjectPrecipitationSprite(drop);
+	}
+}
+
+// Call right after the BSP walk, before validcount changes.
+static void PS3_AddPrecipitationNear(void)
+{
+	const fixed_t limit = (fixed_t)cv_drawdist_precip.value << FRACBITS;
+	INT64 xl, xh, yl, yh;
+	INT32 bx, by;
+
+	if (limit <= 0)
+		return;
+
+	xl = max(((INT64)viewx - limit - bmaporgx) >> MAPBLOCKSHIFT, 0);
+	xh = min(((INT64)viewx + limit - bmaporgx) >> MAPBLOCKSHIFT, bmapwidth - 1);
+	yl = max(((INT64)viewy - limit - bmaporgy) >> MAPBLOCKSHIFT, 0);
+	yh = min(((INT64)viewy + limit - bmaporgy) >> MAPBLOCKSHIFT, bmapheight - 1);
+
+	for (by = (INT32)yl; by <= (INT32)yh; by++)
+		for (bx = (INT32)xl; bx <= (INT32)xh; bx++)
+			PS3_AddPrecipitationChain(P_PrecipInBlock(bx, by), limit);
+
+	PS3_AddPrecipitationChain(P_PrecipOutsideBlocks(), limit);
+}
+#endif
 
 // --------------------------------------------------------------------------
 // HWR_ProjectSprite
@@ -4558,6 +5258,23 @@ void HWR_ProjectSprite(mobj_t *thing)
 		x1 = (FIXED_TO_FLOAT(spritecachedinfo[lumpoff].offset) * this_scale);
 		x2 = (FIXED_TO_FLOAT(spritecachedinfo[lumpoff].width - spritecachedinfo[lumpoff].offset) * this_scale);
 	}
+
+#ifdef _PS3
+	// Skip a sprite wholly beside the view, with its size and its shadow's height as margin.
+	// Models (size unknown here) and paper sprites (own angle) are kept.
+	if (ps3_sidecull && !papersprite
+		&& (!cv_grmdls.value || (md2_models[thing->sprite].notfound && !(thing->skin && thing->sprite == SPR_PLAY))))
+	{
+		const float side = (tr_x - gr_viewx) * gr_viewsin - (tr_y - gr_viewy) * gr_viewcos;
+		const float reach = fabsf(x1) + fabsf(x2) + FIXED_TO_FLOAT(spritecachedinfo[lumpoff].height) * fabsf(this_scale) + 32.0f;
+		const float dz = fabsf(FIXED_TO_FLOAT(interp.z) - gr_viewz), dfloor = fabsf(FIXED_TO_FLOAT(thing->floorz) - gr_viewz);
+		const float ahead = tz + (dz > dfloor ? dz : dfloor) + reach
+			+ fabsf(FIXED_TO_FLOAT(spritecachedinfo[lumpoff].topoffset) * this_scale) + FIXED_TO_FLOAT(thing->height);
+
+		if (fabsf(side) - reach > ahead * ps3_sidetan)
+			return;
+	}
+#endif
 
 	z1 = tr_y + x1 * rightsin;
 	z2 = tr_y - x2 * rightsin;
@@ -4748,14 +5465,36 @@ void HWR_ProjectPrecipitationSprite(precipmobj_t *thing)
 	x2 = tr_x - x2 * rightcos;
 
 	// okay, we can't return now... this is a hack, but weather isn't networked, so it should be ok
+#ifdef _PS3
+	if (thing->thunktic != preciptic) // (see p_tick.c)
+#else
 	if (!(thing->precipflags & PCF_THUNK))
+#endif
 	{
 		if (thing->precipflags & PCF_RAIN)
 			P_RainThinker(thing);
 		else
 			P_SnowThinker(thing);
+#ifdef _PS3
+		thing->thunktic = preciptic;
+#else
 		thing->precipflags |= PCF_THUNK;
+#endif
 	}
+
+#ifdef _PS3
+	// Beside the view (see HWR_ProjectSprite); the drop has been moved above all the same.
+	if (ps3_sidecull)
+	{
+		const float side = (tr_x - gr_viewx) * gr_viewsin - (tr_y - gr_viewy) * gr_viewcos;
+		const float reach = FIXED_TO_FLOAT(spritecachedinfo[lumpoff].width + spritecachedinfo[lumpoff].height) + 32.0f;
+		const float ahead = tz + fabsf(FIXED_TO_FLOAT(interp.z) - gr_viewz) + reach
+			+ fabsf(FIXED_TO_FLOAT(spritecachedinfo[lumpoff].topoffset));
+
+		if (fabsf(side) - reach > ahead * ps3_sidetan)
+			return;
+	}
+#endif
 
 	//
 	// store information in a vissprite
@@ -4782,6 +5521,9 @@ void HWR_ProjectPrecipitationSprite(precipmobj_t *thing)
 	vis->ty = FIXED_TO_FLOAT(interp.z + spritecachedinfo[lumpoff].topoffset);
 
 	vis->precip = true;
+#ifdef _PS3
+	vis->basey = FIXED_TO_FLOAT(interp.z);
+#endif
 }
 
 static boolean drewsky = false;
@@ -4961,7 +5703,23 @@ void HWR_RenderFrame(INT32 viewnumber, player_t *player, boolean skybox)
 
 	a1 = gld_FrustumAngle(gr_aimingangle);
 	gld_clipper_Clear();
+#ifdef _PS3
+	a1 = PS3_FrustumAngle(fpov, a1);
+	{
+		// Sprites get 5 degrees more than the walls, or 10 more than the picture if that is wider.
+		double half = (double)a1 * (360.0 / 4294967296.0) + 5.0;
+		if (half < fpov / 2.0 + 10.0)
+			half = fpov / 2.0 + 10.0;
+		ps3_sidecull = (!splitscreen && a1 < ANGLE_90 && half < 85.0);
+		ps3_sidetan = ps3_sidecull ? (float)tan(half * (M_PIl / 180.0)) : 0.0f;
+	}
+	if (a1 < ANGLE_180) // wider: nothing to clip
+		gld_clipper_SafeAddClipRange(PS3_AngleToPseudo(viewangle + a1), PS3_AngleToPseudo(viewangle - a1));
+	if (++ps3_viewcount == 0)
+		ps3_viewcount = 1;
+#else
 	gld_clipper_SafeAddClipRange(viewangle + a1, viewangle - a1);
+#endif
 #ifdef HAVE_SPHEREFRUSTRUM
 	gld_FrustrumSetup();
 #endif
@@ -4985,6 +5743,9 @@ void HWR_RenderFrame(INT32 viewnumber, player_t *player, boolean skybox)
 #endif
 	HWR_RenderBSPNode((INT32)numnodes-1);
 #ifdef _PS3
+	PS3_Perf_Begin(PS3_PERF_ADDSPR);
+	PS3_AddPrecipitationNear();
+	PS3_Perf_End(PS3_PERF_ADDSPR);
 	PS3_Perf_End(PS3_PERF_BSP);
 #endif
 

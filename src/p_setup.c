@@ -734,6 +734,11 @@ static void P_LoadRawSectors(UINT8 *data, size_t i)
 		ss->ffloors = NULL;
 		ss->lightlist = NULL;
 		ss->numlights = 0;
+#ifdef _PS3
+		ss->ps3lightsig = 0;
+		ss->ps3lightview = 0;
+		ss->ps3precipstamp = 0;
+#endif
 		ss->attached = NULL;
 		ss->attachedsolid = NULL;
 		ss->numattached = 0;
@@ -814,6 +819,9 @@ static void P_LoadRawNodes(UINT8 *data, size_t i)
 				no->bbox[j][k] = SHORT(mn->bbox[j][k])<<FRACBITS;
 		}
 	}
+#ifdef _PS3
+	R_PS3MakeNodes();
+#endif
 }
 
 static void P_LoadNodes(lumpnum_t lumpnum)
@@ -3008,6 +3016,9 @@ boolean P_SetupLevel(boolean skipprecip)
 	R_FlushTranslationColormapCache();
 
 	Z_FreeTags(PU_LEVEL, PU_PURGELEVEL - 1);
+#ifdef _PS3
+	R_PS3ForgetPoints();
+#endif
 
 #if defined (WALLSPLATS) || defined (FLOORSPLATS)
 	// clear the splats from previous level

@@ -1647,13 +1647,21 @@ static void R_ProjectPrecipitationSprite(precipmobj_t *thing)
 	}
 
 	// okay, we can't return now except for vertical clipping... this is a hack, but weather isn't networked, so it should be ok
+#ifdef _PS3
+	if (thing->thunktic != preciptic) // (see p_tick.c)
+#else
 	if (!(thing->precipflags & PCF_THUNK))
+#endif
 	{
 		if (thing->precipflags & PCF_RAIN)
 			P_RainThinker(thing);
 		else
 			P_SnowThinker(thing);
+#ifdef _PS3
+		thing->thunktic = preciptic;
+#else
 		thing->precipflags |= PCF_THUNK;
+#endif
 	}
 
 

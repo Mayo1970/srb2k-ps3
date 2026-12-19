@@ -9,7 +9,13 @@
 
 static ps3gl_texture_t s_dummy_texture;
 
+uint32_t ps3gl_flip_gen;
+int ps3gl_mode2d;
+int ps3gl_atlas_on = 1;
+ps3gl_texture_t *ps3gl_tex0_override;
+
 static void build_gcm_texture(ps3gl_texture_t *t);
+static void atlas_shutdown(void);
 
 /* Opaque black: what GLSL reads from a sampler with no texture bound. */
 static void create_dummy_texture(void)
@@ -51,6 +57,7 @@ void ps3gl_textures_init(void)
     for (int i = 0; i < PS3GL_MAX_TEXTURES; i++) {
         ps3gl.textures[i].glname = -1;
         ps3gl.textures[i].data   = NULL;
+        ps3gl.textures[i].atlas_page = 0;
     }
     ps3gl.tex_next_name = 1;
     ps3gl.tex_search_hint = 0;
@@ -72,6 +79,7 @@ void ps3gl_textures_shutdown(void)
         s_dummy_texture.data = NULL;
     }
     ps3gl.dummy_texture = NULL;
+    atlas_shutdown();
 }
 
 /* Lookup / Allocate: a texture name is its slot index + 1, so lookups never scan. */
@@ -94,6 +102,7 @@ static void texture_init_slot(ps3gl_texture_t *t, GLuint name)
     t->mag_filter = GCM_TEXTURE_LINEAR;
     t->remap      = PS3GL_TEX_REMAP_IDENTITY;
     t->dirty      = 1;
+    ps3gl_flip_gen++;
 }
 
 ps3gl_texture_t *ps3gl_texture_alloc(GLuint name)
@@ -156,6 +165,7 @@ void ps3gl_DeleteTextures(GLsizei n, const GLuint *textures)
                     ps3gl.tmu[j].dirty = 1;
                 }
             }
+            ps3gl_atlas_evict(t);
             if (t->data) {
                 rsxFree(t->data);
                 t->data = NULL;
@@ -177,7 +187,10 @@ void ps3gl_BindTexture(GLenum target, GLuint texture)
         }
     }
     if (tmu->bound == t) return;
-    ps3gl_flush_pending();
+    /* Pending atlas fans sample the page, not the bound texture: a texture in the same page keeps them merging. */
+    if (!(ps3gl.active_tmu == 0 && t && t->data && t->atlas_page
+          && t->atlas_page == ps3gl_pending_atlas_page()))
+        ps3gl_flush_pending();
     tmu->dirty = 1;
     tmu->bound = t;
 }
@@ -364,11 +377,13 @@ static void tex_image(ps3gl_texture_t *t, GLint level, GLint internalformat,
                       GLsizei width, GLsizei height, GLenum format,
                       const void *pixels, int alloc_levels)
 {
+    ps3gl_atlas_evict(t);
     if (level == 0) {
         if (!texture_storage(t, width, height, alloc_levels)) return;
         t->num_levels = 0; /* becomes 1 once this level's data lands below */
         t->remap = gl_format_remap(internalformat);
         t->flipped = 0;
+        ps3gl_flip_gen++;
     }
 
     if (!t->data) return; /* level>0 arrived before level 0 -- ignore */
@@ -474,6 +489,7 @@ void ps3gl_TexSubImage2D(GLenum target, GLint level, GLint xoff, GLint yoff,
 
     ps3gl_texture_t *t = ps3gl.tmu[ps3gl.active_tmu].bound;
     if (!t || !t->data) return;
+    ps3gl_atlas_evict(t);
 
     int src_bpp = gl_format_bpp(format);
     const uint8_t *src = (const uint8_t *)pixels;
@@ -527,10 +543,12 @@ void ps3gl_CopyTexImage2D(GLenum target, GLint level, GLenum internalformat,
     (void)target; (void)border;
 
     if (!t || level != 0 || w <= 0 || h <= 0) return;
+    ps3gl_atlas_evict(t);
     if (!texture_storage(t, w, h, 1)) return;
     t->num_levels = 1;
     t->remap = gl_format_remap((GLint)internalformat);
     t->flipped = 0;
+    ps3gl_flip_gen++;
     build_gcm_texture(t);
     t->dirty = 1;
     ps3gl_copy_color_rows(t, 0, 0, x, y, w, h);
@@ -668,7 +686,7 @@ void ps3gl_apply_textures(void)
 
     for (int i = 0; i < PS3GL_MAX_TMUS; i++) {
         ps3gl_tmu_t *tmu = &ps3gl.tmu[i];
-        ps3gl_texture_t *t = tmu->bound;
+        ps3gl_texture_t *t = (i == 0 && ps3gl_tex0_override) ? ps3gl_tex0_override : tmu->bound;
         int usable = t && t->data && (program || tmu->enabled);
 
         if (!usable && program && i == 0 && ps3gl.dummy_texture) {
@@ -705,4 +723,212 @@ void ps3gl_apply_textures(void)
         t->dirty = 0;
         tmu->applied = t;
     }
+}
+
+/* ---- 2D atlas ----
+ * A copy of each small texture sits in a page with a one-texel border copied from its edges,
+ * so clamped sampling matches the original. The original storage stays the one that 3D draws use. */
+
+#define ATLAS_SIZE       1024
+#define ATLAS_PITCH      (ATLAS_SIZE * 4)
+#define ATLAS_MAX_PAGES  2
+#define ATLAS_MAX_DIM    64
+#define ATLAS_MAX_SHELVES 96
+#define ATLAS_MAX_FREE   512
+
+typedef struct {
+    uint16_t y, h, x;
+} atlas_shelf_t;
+
+typedef struct {
+    ps3gl_texture_t tex;
+    atlas_shelf_t   shelves[ATLAS_MAX_SHELVES];
+    int             num_shelves;
+    uint16_t        top;
+} atlas_page_t;
+
+typedef struct {
+    uint8_t  page;
+    uint16_t x, y, w, h;
+} atlas_free_t;
+
+static atlas_page_t *s_pages[ATLAS_MAX_PAGES];
+static atlas_free_t s_free[ATLAS_MAX_FREE];
+static int s_num_free;
+
+static void atlas_shutdown(void)
+{
+    for (int i = 0; i < ATLAS_MAX_PAGES; i++) {
+        if (!s_pages[i]) continue;
+        if (s_pages[i]->tex.data) rsxFree(s_pages[i]->tex.data);
+        free(s_pages[i]);
+        s_pages[i] = NULL;
+    }
+    s_num_free = 0;
+    for (int i = 0; i < PS3GL_MAX_TEXTURES; i++)
+        ps3gl.textures[i].atlas_page = 0;
+}
+
+static atlas_page_t *atlas_new_page(uint8_t min_filter, uint8_t mag_filter)
+{
+    atlas_page_t *p = (atlas_page_t *)calloc(1, sizeof(*p));
+    if (!p) return NULL;
+    p->tex.data = (uint8_t *)rsxMemalign(128, ATLAS_PITCH * ATLAS_SIZE);
+    if (!p->tex.data) {
+        free(p);
+        return NULL;
+    }
+    rsxAddressToOffset(p->tex.data, &p->tex.offset);
+    p->tex.glname     = -3;
+    p->tex.width      = ATLAS_SIZE;
+    p->tex.height     = ATLAS_SIZE;
+    p->tex.bpp        = 4;
+    p->tex.num_levels = 1;
+    p->tex.max_levels = 1;
+    p->tex.wrap_s     = GCM_TEXTURE_CLAMP_TO_EDGE;
+    p->tex.wrap_t     = GCM_TEXTURE_CLAMP_TO_EDGE;
+    p->tex.min_filter = min_filter;
+    p->tex.mag_filter = mag_filter;
+    p->tex.remap      = PS3GL_TEX_REMAP_IDENTITY;
+    build_gcm_texture(&p->tex);
+    p->tex.dirty = 1;
+    return p;
+}
+
+void ps3gl_atlas_evict(ps3gl_texture_t *t)
+{
+    if (!t || !t->atlas_page) return;
+    if (s_num_free < ATLAS_MAX_FREE) {
+        atlas_free_t *f = &s_free[s_num_free++];
+        f->page = t->atlas_page;
+        f->x = t->atlas_x;
+        f->y = t->atlas_y;
+        f->w = (uint16_t)(t->width + 2);
+        f->h = (uint16_t)(t->height + 2);
+    }
+    t->atlas_page = 0;
+}
+
+/* Finds room for a pw x ph slot in page index pi; returns 1 and the origin on success. */
+static int atlas_alloc_in(int pi, uint16_t pw, uint16_t ph, uint16_t *x, uint16_t *y)
+{
+    atlas_page_t *p = s_pages[pi];
+    for (int i = 0; i < s_num_free; i++) {
+        if (s_free[i].page == pi + 1 && s_free[i].w == pw && s_free[i].h == ph) {
+            *x = s_free[i].x;
+            *y = s_free[i].y;
+            s_free[i] = s_free[--s_num_free];
+            return 1;
+        }
+    }
+    for (int i = 0; i < p->num_shelves; i++) {
+        atlas_shelf_t *sh = &p->shelves[i];
+        if (sh->h == ph && sh->x + pw <= ATLAS_SIZE) {
+            *x = sh->x;
+            *y = sh->y;
+            sh->x = (uint16_t)(sh->x + pw);
+            return 1;
+        }
+    }
+    if (p->num_shelves < ATLAS_MAX_SHELVES && p->top + ph <= ATLAS_SIZE) {
+        atlas_shelf_t *sh = &p->shelves[p->num_shelves++];
+        sh->y = p->top;
+        sh->h = ph;
+        sh->x = pw;
+        p->top = (uint16_t)(p->top + ph);
+        *x = 0;
+        *y = sh->y;
+        return 1;
+    }
+    return 0;
+}
+
+/* GPU copy of the texture and its edge texels into the slot; the CPU never reads VRAM. */
+static void atlas_blit(atlas_page_t *p, const ps3gl_texture_t *t, uint16_t x, uint16_t y)
+{
+    gcmContextData *ctx = ps3gl_get_ctx();
+    const uint32_t w = t->width, h = t->height, tp = w * 4u;
+    const uint32_t src = t->offset, last_row = src + (h - 1u) * tp;
+    const uint32_t dst = p->tex.offset + (uint32_t)y * ATLAS_PITCH + (uint32_t)x * 4u;
+    const uint32_t inner = dst + ATLAS_PITCH + 4u;
+    const uint32_t bottom = dst + (h + 1u) * ATLAS_PITCH;
+
+    if (!ctx) return;
+    /* Earlier draws may still sample a reused slot; later draws must see the copy. */
+    rsxSetWaitForIdle(ctx);
+    ps3gl_transfer_lines(ctx, GCM_TRANSFER_LOCAL_TO_LOCAL, inner, ATLAS_PITCH, src, tp, tp, h);
+    ps3gl_transfer_lines(ctx, GCM_TRANSFER_LOCAL_TO_LOCAL, inner - 4u, ATLAS_PITCH, src, tp, 4u, h);
+    ps3gl_transfer_lines(ctx, GCM_TRANSFER_LOCAL_TO_LOCAL, inner + tp, ATLAS_PITCH, src + tp - 4u, tp, 4u, h);
+    ps3gl_transfer_lines(ctx, GCM_TRANSFER_LOCAL_TO_LOCAL, dst + 4u, ATLAS_PITCH, src, tp, tp, 1u);
+    ps3gl_transfer_lines(ctx, GCM_TRANSFER_LOCAL_TO_LOCAL, bottom + 4u, ATLAS_PITCH, last_row, tp, tp, 1u);
+    ps3gl_transfer_lines(ctx, GCM_TRANSFER_LOCAL_TO_LOCAL, dst, ATLAS_PITCH, src, tp, 4u, 1u);
+    ps3gl_transfer_lines(ctx, GCM_TRANSFER_LOCAL_TO_LOCAL, dst + (w + 1u) * 4u, ATLAS_PITCH, src + tp - 4u, tp, 4u, 1u);
+    ps3gl_transfer_lines(ctx, GCM_TRANSFER_LOCAL_TO_LOCAL, bottom, ATLAS_PITCH, last_row, tp, 4u, 1u);
+    ps3gl_transfer_lines(ctx, GCM_TRANSFER_LOCAL_TO_LOCAL, bottom + (w + 1u) * 4u, ATLAS_PITCH, last_row + tp - 4u, tp, 4u, 1u);
+    rsxSetWaitForIdle(ctx);
+    rsxInvalidateTextureCache(ctx, GCM_INVALIDATE_TEXTURE);
+}
+
+static int atlas_filter_ok(uint8_t f)
+{
+    return f == GCM_TEXTURE_NEAREST || f == GCM_TEXTURE_LINEAR;
+}
+
+/* Page (1-based) holding t, with st -> page st as (au + s*su, av + t*sv); 0 if t cannot use the atlas. */
+int ps3gl_atlas_slot(ps3gl_texture_t *t, float *au, float *av, float *su, float *sv)
+{
+    uint16_t x = 0, y = 0, pw, ph;
+    int pi;
+
+    if (!t || !t->data || t->flipped || t->num_levels != 1 || t->width > ATLAS_MAX_DIM
+        || t->height > ATLAS_MAX_DIM || t->remap != PS3GL_TEX_REMAP_IDENTITY
+        || !atlas_filter_ok(t->min_filter) || !atlas_filter_ok(t->mag_filter))
+        return 0;
+
+    if (t->atlas_page) {
+        atlas_page_t *p = s_pages[t->atlas_page - 1];
+        if (p && p->tex.min_filter == t->min_filter && p->tex.mag_filter == t->mag_filter)
+            goto found;
+        ps3gl_flush_pending();
+        ps3gl_atlas_evict(t);
+    }
+
+    pw = (uint16_t)(t->width + 2);
+    ph = (uint16_t)(t->height + 2);
+    for (pi = 0; pi < ATLAS_MAX_PAGES; pi++) {
+        atlas_page_t *p = s_pages[pi];
+        if (!p) {
+            p = s_pages[pi] = atlas_new_page(t->min_filter, t->mag_filter);
+            if (!p) return 0;
+        }
+        if (p->tex.min_filter != t->min_filter || p->tex.mag_filter != t->mag_filter)
+            continue;
+        if (atlas_alloc_in(pi, pw, ph, &x, &y))
+            break;
+    }
+    if (pi == ATLAS_MAX_PAGES)
+        return 0;
+    /* The copy goes into the command stream ahead of any fan that samples it. */
+    ps3gl_flush_pending();
+    atlas_blit(s_pages[pi], t, x, y);
+    t->atlas_page = (uint8_t)(pi + 1);
+    t->atlas_x = x;
+    t->atlas_y = y;
+
+found:
+    *au = (float)(t->atlas_x + 1) / (float)ATLAS_SIZE;
+    *av = (float)(t->atlas_y + 1) / (float)ATLAS_SIZE;
+    *su = (float)t->width / (float)ATLAS_SIZE;
+    *sv = (float)t->height / (float)ATLAS_SIZE;
+    return t->atlas_page;
+}
+
+ps3gl_texture_t *ps3gl_atlas_page_texture(int page)
+{
+    return (page > 0 && page <= ATLAS_MAX_PAGES && s_pages[page - 1]) ? &s_pages[page - 1]->tex : NULL;
+}
+
+void ps3gl_Set2DMode(int on)
+{
+    ps3gl_mode2d = on;
 }

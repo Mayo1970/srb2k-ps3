@@ -43,6 +43,13 @@ tic_t leveltime;
 // Both the head and tail of the thinker list.
 thinker_t thinkercap;
 
+#ifdef _PS3
+// Weather has its own list that is never run: the renderer moves the drops it draws, and
+// preciptic replaces the mark that P_NullPrecipThinker took off each of ~12000 drops per tic.
+thinker_t precipcap = {&precipcap, &precipcap, {NULL}, 0};
+UINT32 preciptic;
+#endif
+
 void Command_Numthinkers_f(void)
 {
 	INT32 num;
@@ -114,6 +121,11 @@ void Command_Numthinkers_f(void)
 
 		count++;
 	}
+#ifdef _PS3
+	for (think = precipcap.next; think != &precipcap; think = think->next)
+		if (think->function.acp1 == action)
+			count++;
+#endif
 
 	CONS_Printf("%d\n", count);
 }
@@ -184,6 +196,10 @@ void Command_CountMobjs_f(void)
 void P_InitThinkers(void)
 {
 	thinkercap.prev = thinkercap.next = &thinkercap;
+#ifdef _PS3
+	precipcap.prev = precipcap.next = &precipcap;
+	P_ClearPrecipBlocks();
+#endif
 	waypointcap = NULL;
 }
 
@@ -200,6 +216,18 @@ void P_AddThinker(thinker_t *thinker)
 
 	thinker->references = 0;    // killough 11/98: init reference counter to 0
 }
+
+#ifdef _PS3
+void P_AddPrecipThinker(thinker_t *thinker)
+{
+	precipcap.prev->next = thinker;
+	thinker->next = &precipcap;
+	thinker->prev = precipcap.prev;
+	precipcap.prev = thinker;
+
+	thinker->references = 0;
+}
+#endif
 
 //
 // killough 11/98:
@@ -308,6 +336,9 @@ static inline void P_RunThinkers(void)
 		if (currentthinker->function.acp1)
 			currentthinker->function.acp1(currentthinker);
 	}
+#ifdef _PS3
+	preciptic++;
+#endif
 }
 
 //

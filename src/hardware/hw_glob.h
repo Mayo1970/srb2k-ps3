@@ -39,6 +39,13 @@ void HWR_GetFlat(lumpnum_t flatlumpnum, boolean noencoremap);
 
 GLTexture_t *HWR_GetTexture(INT32 tex);
 void HWR_GetPatch(GLPatch_t *gpatch);
+#ifdef _PS3
+size_t HWR_PrecacheLoadedPatches(void);
+extern size_t ps3_colorpatchbytes; // VRAM taken by coloured pictures since the last reset
+void HWR_KeepPatchLumps(boolean keep);
+size_t HWR_KeptPatchLumpBytes(void);
+void HWR_ReleasePatchLump(void *patch, size_t size, boolean kept);
+#endif
 void HWR_GetMappedPatch(GLPatch_t *gpatch, const UINT8 *colormap);
 void HWR_MakePatch(patch_t *patch, GLPatch_t *grPatch, GLMipmap_t *grMipmap, boolean makebitmap);
 void HWR_UnlockCachedPatch(GLPatch_t *gpatch);

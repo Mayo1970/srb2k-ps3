@@ -42,6 +42,8 @@ enum {
     PS3_PERF_FOFLOOP,   // FOF plane walk in HWR_Subsector (inside SUBSECTOR)
     PS3_PERF_POLYOBJ,   // polyobject segs/planes in HWR_Subsector (inside SUBSECTOR)
     PS3_PERF_BATCHSORT, // qsort of the batched polygons (inside BATCH)
+    PS3_PERF_SPUWAIT,   // PPE wait for the SPU batch job (inside BATCH)
+    PS3_PERF_HUD,       // ST_Drawer + HU_Drawer in a level
     PS3_PERF_COUNT
 };
 
@@ -54,14 +56,46 @@ enum {
     PS3_PERF_CNT_SEGS,     // HWR_ProcessSeg calls
     PS3_PERF_CNT_BBOX,     // HWR_CheckBBox calls
     PS3_PERF_CNT_SUBSECTORS, // HWR_Subsector calls
+    PS3_PERF_CNT_SPU_JOBS,
+    PS3_PERF_CNT_SPU_FALLBACKS,
+    PS3_PERF_CNT_DROPS,      // translucent weather drops drawn
+    PS3_PERF_CNT_NODES,      // translucent floors and walls
+    PS3_PERF_CNT_NODEPLANES, // the floors among them
+    PS3_PERF_CNT_NODEKIND,   // neighbours in draw order that differ in kind or blend
+    PS3_PERF_CNT_NODETEX,    // ... else in texture
+    PS3_PERF_CNT_NODELIGHT,  // ... else in light, colormap or alpha
     PS3_PERF_CNT_COUNT
 };
 
 extern consvar_t cv_ps3perf;
+extern consvar_t cv_ps3perffine;
+extern consvar_t cv_ps3atlas;     // i_video.c
+extern consvar_t cv_ps3sprbatch;  // i_video.c
 extern int ps3_perf_on;                 // mirrors cv_ps3perf.value; tested inline
-void PS3_Perf_Begin(int bucket);
-void PS3_Perf_End(int bucket);
+extern int ps3_perf_fine;               // per-object buckets on this frame (ps3_perffine)
+void PS3_Perf_BeginImpl(int bucket);
+void PS3_Perf_EndImpl(int bucket);
+
+// Buckets timed once per polygon, seg or sprite; Auto mode turns them off every other period.
+#define PS3_PERF_IS_FINE(b) ((b) == PS3_PERF_PLANES || (b) == PS3_PERF_WALLS || (b) == PS3_PERF_ADDSPR \
+    || (b) == PS3_PERF_SHADOW || ((b) >= PS3_PERF_GLPOLY && (b) <= PS3_PERF_POLYOBJ))
+
+static inline void PS3_Perf_Begin(int bucket)
+{
+    if (ps3_perf_on && (!PS3_PERF_IS_FINE(bucket) || ps3_perf_fine))
+        PS3_Perf_BeginImpl(bucket);
+}
+
+static inline void PS3_Perf_End(int bucket)
+{
+    if (ps3_perf_on && (!PS3_PERF_IS_FINE(bucket) || ps3_perf_fine))
+        PS3_Perf_EndImpl(bucket);
+}
 void PS3_Perf_Count(int counter, unsigned n);  // adds to the current frame
+void PS3_Perf_Gpu(unsigned long long ns);      // RSX time of one finished frame
+// Names slow loads during a race: start returns 0 (end does nothing) when the probe is off.
+unsigned long long PS3_Perf_LoadStart(void);
+void PS3_Perf_LoadEnd(unsigned long long start, const char *kind, const char *name);
 void PS3_Perf_FrameEnd(void);           // once per main-loop iteration
 
 #endif

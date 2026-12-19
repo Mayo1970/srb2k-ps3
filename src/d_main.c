@@ -523,8 +523,14 @@ static void D_Display(void)
 			lastdraw = false;
 		}
 
+#ifdef _PS3
+		PS3_Perf_Begin(PS3_PERF_HUD);
+#endif
 		ST_Drawer();
 		HU_Drawer();
+#ifdef _PS3
+		PS3_Perf_End(PS3_PERF_HUD);
+#endif
 	}
 
 	// change gamma if needed

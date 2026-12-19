@@ -80,6 +80,9 @@ void K_PlayPowerGloatSound(mobj_t *source);
 const char *K_GetItemPatch(UINT8 item, boolean tiny);
 INT32 K_calcSplitFlags(INT32 snapflags);
 void K_LoadKartHUDGraphics(void);
+#if defined(_PS3) && defined(HWRENDER)
+void K_PrecacheColoredHUD(UINT8 color);
+#endif
 void K_drawKartHUD(void);
 void K_drawKartFreePlay(UINT32 flashtime);
 void K_drawKartTimestamp(tic_t drawtime, INT32 TX, INT32 TY, INT16 emblemmap, UINT8 mode);

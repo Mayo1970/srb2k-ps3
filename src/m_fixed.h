@@ -155,6 +155,14 @@ typedef INT32 fixed_t;
 	// Microsoft Visual C++ (no asm inline)
 	fixed_t __cdecl FixedMul(fixed_t a, fixed_t b);
 	fixed_t __cdecl FixedDiv2(fixed_t a, fixed_t b);
+#elif defined (_PS3)
+	// The C version from m_fixed.c, inline: the call cost more than the multiply.
+	FUNCMATH FUNCINLINE static ATTRINLINE fixed_t FixedMul(fixed_t a, fixed_t b)
+	{
+		return (fixed_t)(((UINT64)((INT64)a * b)) >> FRACBITS);
+	}
+
+	#define __USE_C_FIXEDDIV__
 #else
 	#define __USE_C_FIXEDMUL__
 	#define __USE_C_FIXEDDIV__

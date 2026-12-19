@@ -37,6 +37,8 @@ SPU_LDFLAGS := -Wl,--gc-sections -L$(PS3DEV)/spu/lib
 SPU_LIBS := -lsputhread
 SPU_MIX_ELF := $(BUILD)/spu/spu_mix.elf
 SPU_MIX_OBJ := $(BUILD)/obj/spu_mix_elf.o
+SPU_BATCH_ELF := $(BUILD)/spu/spu_batch.elf
+SPU_BATCH_OBJ := $(BUILD)/obj/spu_batch_elf.o
 
 TITLE := SRB2Kart
 TITLE_ID := KARTPS300
@@ -136,8 +138,18 @@ $(SPU_MIX_OBJ): $(SPU_MIX_ELF)
 	@mkdir -p $(@D)
 	$(BIN2S) -a 128 $(SPU_MIX_ELF) | $(PPU_AS) -o $@
 
-$(ELF): $(SETJMP_OBJ) $(OBJECTS) $(SPU_MIX_OBJ)
-	$(CC) $(LDFLAGS) -o $@ $(SETJMP_OBJ) $(OBJECTS) $(SPU_MIX_OBJ) $(LIBS)
+$(SPU_BATCH_ELF): src/ps3/spu/spu_batch.c src/ps3/spu/spu_batch_shared.h
+	@mkdir -p $(@D)
+	$(SPU_CC) $(SPU_CFLAGS) $(SPU_LDFLAGS) -o $@ src/ps3/spu/spu_batch.c $(SPU_LIBS)
+
+$(SPU_BATCH_OBJ): $(SPU_BATCH_ELF)
+	@mkdir -p $(@D)
+	$(BIN2S) -a 128 $(SPU_BATCH_ELF) | $(PPU_AS) -o $@
+
+$(BUILD)/obj/src/ps3/ps3_spubatch.o $(BUILD)/obj/src/hardware/r_opengl/r_opengl.o: src/ps3/spu/spu_batch_shared.h
+
+$(ELF): $(SETJMP_OBJ) $(OBJECTS) $(SPU_MIX_OBJ) $(SPU_BATCH_OBJ)
+	$(CC) $(LDFLAGS) -o $@ $(SETJMP_OBJ) $(OBJECTS) $(SPU_MIX_OBJ) $(SPU_BATCH_OBJ) $(LIBS)
 
 self: $(ELF)
 	$(SPRXLINKER) $(ELF)
@@ -155,12 +167,12 @@ pkg: $(ELF)
 linkcheck: $(ELF)
 	bash tools/ps3/linkcheck.sh $(ELF)
 
-undef: $(SETJMP_OBJ) $(OBJECTS) $(SPU_MIX_OBJ)
-	@$(CC) $(LDFLAGS) -o $(BUILD)/undef.elf $(SETJMP_OBJ) $(OBJECTS) $(SPU_MIX_OBJ) $(LIBS) > $(BUILD)/undef.log 2>&1 || true
+undef: $(SETJMP_OBJ) $(OBJECTS) $(SPU_MIX_OBJ) $(SPU_BATCH_OBJ)
+	@$(CC) $(LDFLAGS) -o $(BUILD)/undef.elf $(SETJMP_OBJ) $(OBJECTS) $(SPU_MIX_OBJ) $(SPU_BATCH_OBJ) $(LIBS) > $(BUILD)/undef.log 2>&1 || true
 	bash tools/ps3/undef.sh $(BUILD)/undef.log
 
-$(BUILD)/tocprobe.elf: $(SETJMP_OBJ) $(OBJECTS) $(SPU_MIX_OBJ)
-	$(CC) $(LDFLAGS) -Wl,--unresolved-symbols=ignore-all -o $@ $(SETJMP_OBJ) $(OBJECTS) $(SPU_MIX_OBJ) $(LIBS)
+$(BUILD)/tocprobe.elf: $(SETJMP_OBJ) $(OBJECTS) $(SPU_MIX_OBJ) $(SPU_BATCH_OBJ)
+	$(CC) $(LDFLAGS) -Wl,--unresolved-symbols=ignore-all -o $@ $(SETJMP_OBJ) $(OBJECTS) $(SPU_MIX_OBJ) $(SPU_BATCH_OBJ) $(LIBS)
 
 tocprobe: $(BUILD)/tocprobe.elf
 	bash tools/ps3/linkcheck.sh $(BUILD)/tocprobe.elf
