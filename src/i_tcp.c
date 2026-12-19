@@ -696,7 +696,15 @@ static boolean hole_punch(ssize_t c)
 		addr.ip4.sin_family      = AF_INET;
 		addr.ip4.sin_addr.s_addr = holepunchpacket->addr;
 		addr.ip4.sin_port        = holepunchpacket->port;
+#if defined (_PS3) && defined (PS3_DEBUG)
+		if (sendto(mysockets[0], NULL, 0, 0, &addr.any, sizeof addr.ip4) == ERRSOCKET)
+		{
+			int e = errno;
+			I_OutputMsg("net: hole punch packet to %s failed (errno %d)\n", SOCK_AddrToStr(&addr), e);
+		}
+#else
 		sendto(mysockets[0], NULL, 0, 0, &addr.any, sizeof addr.ip4);
+#endif
 
 		CONS_Debug(DBG_NETPLAY,
 				"hole punching request from %s\n", SOCK_AddrToStr(&addr));
@@ -910,7 +918,20 @@ static inline ssize_t SOCK_SendToAddr(SOCKET_TYPE socket, mysockaddr_t *sockaddr
 		sockaddr->ip4.sin_len = sizeof(struct sockaddr_in);
 	#endif
 
+#if defined (_PS3) && defined (PS3_DEBUG)
+	{
+		ssize_t sent = sendto(socket, (char *)&doomcom->data, doomcom->datalength, 0, &sockaddr->any, d);
+		if (sent == ERRSOCKET)
+		{
+			int e = errno; // SOCK_Send reads errno after this
+			I_OutputMsg("net: send of %d bytes to %s failed (errno %d)\n", doomcom->datalength, SOCK_AddrToStr(sockaddr), e);
+			errno = e;
+		}
+		return sent;
+	}
+#else
 	return sendto(socket, (char *)&doomcom->data, doomcom->datalength, 0, &sockaddr->any, d);
+#endif
 }
 
 static void SOCK_Send(void)
@@ -1016,13 +1037,22 @@ static SOCKET_TYPE UDP_Bind(int family, struct sockaddr *addr, socklen_t addrlen
 	}
 #endif
 
+#ifdef _PS3
+	// PSL1GHT's struct sockaddr has no data bytes, so a struct copy loses the address and port.
+	memcpy(&straddr.ip4, addr, sizeof (straddr.ip4));
+#else
 	straddr.any = *addr;
+#endif
 	I_OutputMsg("Binding to %s\n", SOCK_AddrToStr(&straddr));
 
 	if (family == AF_INET)
 	{
 		mysockaddr_t tmpaddr;
+#ifdef _PS3
+		memcpy(&tmpaddr.ip4, addr, sizeof (tmpaddr.ip4));
+#else
 		tmpaddr.any = *addr ;
+#endif
 		if (tmpaddr.ip4.sin_addr.s_addr == htonl(INADDR_ANY))
 		{
 			opt = true;
@@ -1577,11 +1607,19 @@ static boolean SOCK_GetAddr(struct sockaddr_in *sin, const char *address, const 
 
 	if (gaie != 0)
 	{
+#if defined (_PS3) && defined (PS3_DEBUG)
+		I_OutputMsg("net: cannot resolve '%s' port '%s' (error %d, errno %d)\n", address, port, gaie, errno);
+#endif
 		I_freeaddrinfo(ai);
 		return false;
 	}
 
 	runp = ai;
+
+#ifdef _PS3
+	// The empty probe packet can fail on PS3, which drops a good server. IPv4 only: use the first address.
+	test = false;
+#endif
 
 	if (test)
 	{
@@ -1622,6 +1660,11 @@ static SINT8 SOCK_NetMakeNodewPort(const char *address, const char *port)
 		}
 	}
 
+#if defined (_PS3) && defined (PS3_DEBUG)
+	I_OutputMsg("net: node %d for %s:%s is %s\n", newnode, address, port ? port : "",
+		newnode != -1 ? SOCK_GetNodeAddress(newnode) : "none (no free node)");
+#endif
+
 	return newnode;
 }
 
@@ -1658,7 +1701,15 @@ static void rendezvous(int size)
 	#ifdef _PS3
 		rzv.ip4.sin_len = sizeof(struct sockaddr_in);
 	#endif
+#if defined (_PS3) && defined (PS3_DEBUG)
+		if (sendto(mysockets[0], doomcom->data, size, 0, &rzv.any, sizeof rzv.ip4) == ERRSOCKET)
+		{
+			int e = errno;
+			I_OutputMsg("net: relay packet to %s failed (errno %d)\n", SOCK_AddrToStr(&rzv), e);
+		}
+#else
 		sendto(mysockets[0], doomcom->data, size, 0, &rzv.any, sizeof rzv.ip4);
+#endif
 	}
 
 	free(addrs);

@@ -2659,9 +2659,15 @@ void K_SpawnMineExplosion(mobj_t *source, UINT8 color)
 		dust->scalespeed = source->scale/12;
 		P_InstaThrust(dust, dust->angle, FixedMul(20*FRACUNIT, source->scale));
 
-		truc = P_SpawnMobj(source->x + P_RandomRange(-radius, radius)*FRACUNIT,
-			source->y + P_RandomRange(-radius, radius)*FRACUNIT,
-			source->z + P_RandomRange(0, height)*FRACUNIT, MT_BOOMEXPLODE);
+		{
+			// The PC build (x86 GCC) draws the last argument first; netgames need the same order here.
+			const INT32 rndz = P_RandomRange(0, height);
+			const INT32 rndy = P_RandomRange(-radius, radius);
+			const INT32 rndx = P_RandomRange(-radius, radius);
+			truc = P_SpawnMobj(source->x + rndx*FRACUNIT,
+				source->y + rndy*FRACUNIT,
+				source->z + rndz*FRACUNIT, MT_BOOMEXPLODE);
+		}
 		K_MatchGenericExtraFlags(truc, source);
 		P_SetScale(truc, source->scale);
 		truc->destscale = source->scale*6;
@@ -2678,9 +2684,15 @@ void K_SpawnMineExplosion(mobj_t *source, UINT8 color)
 
 	for (i = 0; i < 16; i++)
 	{
-		dust = P_SpawnMobj(source->x + P_RandomRange(-radius, radius)*FRACUNIT,
-			source->y + P_RandomRange(-radius, radius)*FRACUNIT,
-			source->z + P_RandomRange(0, height)*FRACUNIT, MT_SMOKE);
+		{
+			// The PC build (x86 GCC) draws the last argument first; netgames need the same order here.
+			const INT32 rndz = P_RandomRange(0, height);
+			const INT32 rndy = P_RandomRange(-radius, radius);
+			const INT32 rndx = P_RandomRange(-radius, radius);
+			dust = P_SpawnMobj(source->x + rndx*FRACUNIT,
+				source->y + rndy*FRACUNIT,
+				source->z + rndz*FRACUNIT, MT_SMOKE);
+		}
 		P_SetMobjState(dust, S_OPAQUESMOKE1);
 		P_SetScale(dust, source->scale);
 		dust->destscale = source->scale*10;
@@ -2688,9 +2700,15 @@ void K_SpawnMineExplosion(mobj_t *source, UINT8 color)
 		dust->tics = 30;
 		dust->momz = P_RandomRange(FixedMul(3*FRACUNIT, source->scale)>>FRACBITS, FixedMul(7*FRACUNIT, source->scale)>>FRACBITS)*FRACUNIT;
 
-		truc = P_SpawnMobj(source->x + P_RandomRange(-radius, radius)*FRACUNIT,
-			source->y + P_RandomRange(-radius, radius)*FRACUNIT,
-			source->z + P_RandomRange(0, height)*FRACUNIT, MT_BOOMPARTICLE);
+		{
+			// The PC build (x86 GCC) draws the last argument first; netgames need the same order here.
+			const INT32 rndz = P_RandomRange(0, height);
+			const INT32 rndy = P_RandomRange(-radius, radius);
+			const INT32 rndx = P_RandomRange(-radius, radius);
+			truc = P_SpawnMobj(source->x + rndx*FRACUNIT,
+				source->y + rndy*FRACUNIT,
+				source->z + rndz*FRACUNIT, MT_BOOMPARTICLE);
+		}
 		K_MatchGenericExtraFlags(truc, source);
 		P_SetScale(truc, source->scale);
 		truc->destscale = source->scale*5;
@@ -3041,9 +3059,14 @@ void K_SpawnWipeoutTrail(mobj_t *mo, boolean translucent)
 	else
 		aoff += ANGLE_45;
 
-	dust = P_SpawnMobj(mo->x + FixedMul(24*mo->scale, FINECOSINE(aoff>>ANGLETOFINESHIFT)) + (P_RandomRange(-8,8) << FRACBITS),
-		mo->y + FixedMul(24*mo->scale, FINESINE(aoff>>ANGLETOFINESHIFT)) + (P_RandomRange(-8,8) << FRACBITS),
-		mo->z, MT_WIPEOUTTRAIL);
+	{
+		// The PC build (x86 GCC) draws the last argument first; netgames need the same order here.
+		const INT32 rndy = P_RandomRange(-8,8);
+		const INT32 rndx = P_RandomRange(-8,8);
+		dust = P_SpawnMobj(mo->x + FixedMul(24*mo->scale, FINECOSINE(aoff>>ANGLETOFINESHIFT)) + (rndx << FRACBITS),
+			mo->y + FixedMul(24*mo->scale, FINESINE(aoff>>ANGLETOFINESHIFT)) + (rndy << FRACBITS),
+			mo->z, MT_WIPEOUTTRAIL);
+	}
 
 	P_SetTarget(&dust->target, mo);
 	dust->angle = R_PointToAngle2(0,0,mo->momx,mo->momy);
@@ -4657,9 +4680,13 @@ void K_KartPlayerThink(player_t *player, ticcmd_t *cmd)
 	// Speed lines
 	if ((player->kartstuff[k_sneakertimer] || player->kartstuff[k_driftboost] || player->kartstuff[k_startboost]) && player->speed > 0)
 	{
-		mobj_t *fast = P_SpawnMobj(player->mo->x + (P_RandomRange(-36,36) * player->mo->scale),
-			player->mo->y + (P_RandomRange(-36,36) * player->mo->scale),
-			player->mo->z + (player->mo->height/2) + (P_RandomRange(-20,20) * player->mo->scale),
+		// The PC build (x86 GCC) draws the last argument first; netgames need the same order here.
+		const INT32 rndz = P_RandomRange(-20,20);
+		const INT32 rndy = P_RandomRange(-36,36);
+		const INT32 rndx = P_RandomRange(-36,36);
+		mobj_t *fast = P_SpawnMobj(player->mo->x + (rndx * player->mo->scale),
+			player->mo->y + (rndy * player->mo->scale),
+			player->mo->z + (player->mo->height/2) + (rndz * player->mo->scale),
 			MT_FASTLINE);
 		fast->angle = R_PointToAngle2(0, 0, player->mo->momx, player->mo->momy);
 		fast->momx = 3*player->mo->momx/4;

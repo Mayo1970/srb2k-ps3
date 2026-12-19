@@ -202,6 +202,17 @@ extern const char *netxcmdnames[MAXNETXCMD - 1];
 //Packet composition for Command_TeamChange_f() ServerTeamChange, etc.
 //bitwise structs make packing bits a little easier, but byte alignment harder?
 //todo: decide whether to make the other netcommands conform, or just get rid of this experiment.
+#ifdef SRB2_BIG_ENDIAN
+// Big-endian compilers allocate bitfields from the top bit, so the order is reversed to match the PC packet.
+typedef struct {
+	UINT32 unused       : 3;
+	UINT32 scrambled    : 1;
+	UINT32 autobalance  : 1;
+	UINT32 verification : 1;
+	UINT32 newteam      : 5;
+	UINT32 playernum    : 5;
+} ATTRPACK changeteam_packet_t;
+#else
 typedef struct {
 	UINT32 playernum    : 5;  // value 0 to 31
 	UINT32 newteam      : 5;  // value 0 to 31
@@ -209,6 +220,7 @@ typedef struct {
 	UINT32 autobalance  : 1;  // value 0 to 1
 	UINT32 scrambled    : 1;  // value 0 to 1
 } ATTRPACK changeteam_packet_t;
+#endif
 
 #ifdef _MSC_VER
 #pragma warning(default : 4214)

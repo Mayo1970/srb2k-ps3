@@ -4784,7 +4784,7 @@ static void HandlePacketFromAwayNode(SINT8 node)
 
 			nodeingame[(UINT8)servernode] = true;
 			serverplayer = netbuffer->u.servercfg.serverplayer;
-			doomcom->numslots = SHORT(netbuffer->u.servercfg.totalslotnum);
+			doomcom->numslots = netbuffer->u.servercfg.totalslotnum; // UINT8: a swap gives 0 on big-endian
 			mynode = netbuffer->u.servercfg.clientnode;
 			if (serverplayer >= 0)
 				playernode[(UINT8)serverplayer] = servernode;
@@ -5785,7 +5785,7 @@ static void SV_SendTics(void)
 			netbuffer->packettype = PT_SERVERTICS;
 			netbuffer->u.serverpak.starttic = (UINT8)realfirsttic;
 			netbuffer->u.serverpak.numtics = (UINT8)(lasttictosend - realfirsttic);
-			netbuffer->u.serverpak.numslots = (UINT8)SHORT(doomcom->numslots);
+			netbuffer->u.serverpak.numslots = (UINT8)doomcom->numslots; // UINT8: a swap gives 0 on big-endian
 			bufpos = (UINT8 *)&netbuffer->u.serverpak.cmds;
 
 			for (i = realfirsttic; i < lasttictosend; i++)

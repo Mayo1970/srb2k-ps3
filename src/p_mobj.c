@@ -8126,7 +8126,12 @@ void P_MobjThinker(mobj_t *mobj)
 				smoke->momy = mobj->target->momy/2;
 				smoke->momz = mobj->target->momz/2;
 
-				P_Thrust(smoke, mobj->angle+FixedAngle(P_RandomRange(135, 225)<<FRACBITS), P_RandomRange(0, 8) * mobj->target->scale);
+				{
+					// The PC build (x86 GCC) draws the last argument first; netgames need the same order here.
+					const INT32 rndspeed = P_RandomRange(0, 8);
+					const INT32 rndang = P_RandomRange(135, 225);
+					P_Thrust(smoke, mobj->angle+FixedAngle(rndang<<FRACBITS), rndspeed * mobj->target->scale);
+				}
 			}
 			break;
 		case MT_SPARKLETRAIL:
@@ -8392,10 +8397,16 @@ void P_MobjThinker(mobj_t *mobj)
 				}
 				else
 				{
-					P_SpawnMobj(mobj->x + (P_RandomRange(-48,48)*mobj->scale),
-						mobj->y + (P_RandomRange(-48,48)*mobj->scale),
-						mobj->z + (24*mobj->scale) + (P_RandomRange(-8,8)*mobj->scale),
-						MT_SIGNSPARKLE);
+					{
+						// The PC build (x86 GCC) draws the last argument first; netgames need the same order here.
+						const INT32 rndz = P_RandomRange(-8,8);
+						const INT32 rndy = P_RandomRange(-48,48);
+						const INT32 rndx = P_RandomRange(-48,48);
+						P_SpawnMobj(mobj->x + (rndx*mobj->scale),
+							mobj->y + (rndy*mobj->scale),
+							mobj->z + (24*mobj->scale) + (rndz*mobj->scale),
+							MT_SIGNSPARKLE);
+					}
 					mobj->flags &= ~MF_NOGRAVITY;
 					if (abs(mobj->z - mobj->movefactor) <= (512*mobj->scale) && !mobj->cvmem)
 					{
@@ -8454,7 +8465,10 @@ void P_MobjThinker(mobj_t *mobj)
 			else // fire + smoke pillar
 			{
 				UINT8 i;
-				mobj_t *fire = P_SpawnMobj(mobj->x + (P_RandomRange(-32, 32)*mobj->scale), mobj->y + (P_RandomRange(-32, 32)*mobj->scale), mobj->z, MT_THOK);
+				// The PC build (x86 GCC) draws the last argument first; netgames need the same order here.
+				const INT32 rndy = P_RandomRange(-32, 32);
+				const INT32 rndx = P_RandomRange(-32, 32);
+				mobj_t *fire = P_SpawnMobj(mobj->x + (rndx*mobj->scale), mobj->y + (rndy*mobj->scale), mobj->z, MT_THOK);
 
 				fire->sprite = SPR_FPRT;
 				fire->frame = FF_FULLBRIGHT|FF_TRANS30;
@@ -8466,7 +8480,10 @@ void P_MobjThinker(mobj_t *mobj)
 
 				for (i = 0; i < 2; i++)
 				{
-					mobj_t *smoke = P_SpawnMobj(mobj->x + (P_RandomRange(-16, 16)*mobj->scale), mobj->y + (P_RandomRange(-16, 16)*mobj->scale), mobj->z, MT_SMOKE);
+					// The PC build (x86 GCC) draws the last argument first; netgames need the same order here.
+					const INT32 rndy = P_RandomRange(-16, 16);
+					const INT32 rndx = P_RandomRange(-16, 16);
+					mobj_t *smoke = P_SpawnMobj(mobj->x + (rndx*mobj->scale), mobj->y + (rndy*mobj->scale), mobj->z, MT_SMOKE);
 
 					P_SetMobjState(smoke, S_FZSLOWSMOKE1);
 					smoke->scale = mobj->scale;
@@ -8690,9 +8707,13 @@ void P_MobjThinker(mobj_t *mobj)
 
 				if ((mobj->tracer && !P_MobjWasRemoved(mobj->tracer)) && !(leveltime % 10))
 				{
-					mobj_t *dust = P_SpawnMobj(mobj->x + (P_RandomRange(-4, 4)<<FRACBITS),
-						mobj->y + (P_RandomRange(-4, 4)<<FRACBITS),
-						mobj->z + (P_RandomRange(0, 2)<<FRACBITS), MT_BBZDUST);
+					// The PC build (x86 GCC) draws the last argument first; netgames need the same order here.
+					const INT32 rndz = P_RandomRange(0, 2);
+					const INT32 rndy = P_RandomRange(-4, 4);
+					const INT32 rndx = P_RandomRange(-4, 4);
+					mobj_t *dust = P_SpawnMobj(mobj->x + (rndx<<FRACBITS),
+						mobj->y + (rndy<<FRACBITS),
+						mobj->z + (rndz<<FRACBITS), MT_BBZDUST);
 					P_SetScale(dust, mobj->scale/2);
 					P_InstaThrust(dust, FixedAngle(P_RandomRange(0,359)<<FRACBITS), abs(mobj->tracer->momz)/2);
 

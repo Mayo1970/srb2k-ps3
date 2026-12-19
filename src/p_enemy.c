@@ -8326,8 +8326,14 @@ void A_JawzExplode(mobj_t *actor)
 	{
 		INT32 speed, speed2;
 
-		truc = P_SpawnMobj(actor->x + P_RandomRange(-8, 8)*FRACUNIT, actor->y + P_RandomRange(-8, 8)*FRACUNIT,
-			actor->z + P_RandomRange(0, 8)*FRACUNIT, MT_BOOMPARTICLE);
+		{
+			// The PC build (x86 GCC) draws the last argument first; netgames need the same order here.
+			const INT32 rndz = P_RandomRange(0, 8);
+			const INT32 rndy = P_RandomRange(-8, 8);
+			const INT32 rndx = P_RandomRange(-8, 8);
+			truc = P_SpawnMobj(actor->x + rndx*FRACUNIT, actor->y + rndy*FRACUNIT,
+				actor->z + rndz*FRACUNIT, MT_BOOMPARTICLE);
+		}
 		truc->scale = actor->scale*2;
 
 		speed = FixedMul(7*FRACUNIT, actor->scale)>>FRACBITS;
@@ -8505,9 +8511,13 @@ void A_SPBChase(mobj_t *actor)
 				: (16*R_PointToDist2(0, 0, actor->tracer->momx, actor->tracer->momy))/15) // Going faster than the target
 				&& xyspeed > K_GetKartSpeed(actor->tracer->player, false)/4) // Don't display speedup lines at pitifully low speeds
 			{
-				mobj_t *fast = P_SpawnMobj(actor->x + (P_RandomRange(-24,24) * actor->scale),
-					actor->y + (P_RandomRange(-24,24) * actor->scale),
-					actor->z + (actor->height/2) + (P_RandomRange(-24,24) * actor->scale),
+				// The PC build (x86 GCC) draws the last argument first; netgames need the same order here.
+				const INT32 rndz = P_RandomRange(-24,24);
+				const INT32 rndy = P_RandomRange(-24,24);
+				const INT32 rndx = P_RandomRange(-24,24);
+				mobj_t *fast = P_SpawnMobj(actor->x + (rndx * actor->scale),
+					actor->y + (rndy * actor->scale),
+					actor->z + (actor->height/2) + (rndz * actor->scale),
 					MT_FASTLINE);
 				fast->angle = R_PointToAngle2(0, 0, actor->momx, actor->momy);
 				//fast->momx = (3*actor->momx)/4;
@@ -8709,8 +8719,12 @@ void A_FZBoomSmoke(mobj_t *actor)
 #endif
 	for (i = 0; i < 8+(4*var1); i++)
 	{
-		mobj_t *smoke = P_SpawnMobj(actor->x + (P_RandomRange(-rad, rad)*actor->scale), actor->y + (P_RandomRange(-rad, rad)*actor->scale),
-			actor->z + (P_RandomRange(0, 72)*actor->scale), MT_THOK);
+		// The PC build (x86 GCC) draws the last argument first; netgames need the same order here.
+		const INT32 rndz = P_RandomRange(0, 72);
+		const INT32 rndy = P_RandomRange(-rad, rad);
+		const INT32 rndx = P_RandomRange(-rad, rad);
+		mobj_t *smoke = P_SpawnMobj(actor->x + (rndx*actor->scale), actor->y + (rndy*actor->scale),
+			actor->z + (rndz*actor->scale), MT_THOK);
 
 		P_SetMobjState(smoke, S_FZEROSMOKE1);
 		smoke->tics += P_RandomRange(-3, 4);
@@ -8881,7 +8895,13 @@ void A_MementosTPParticles(mobj_t *actor)
 
 	for (; i<4; i++)
 	{
-		particle = P_SpawnMobj(actor->x + (P_RandomRange(-256, 256)<<FRACBITS), actor->y + (P_RandomRange(-256, 256)<<FRACBITS), actor->z + (P_RandomRange(48, 256)<<FRACBITS), MT_MEMENTOSPARTICLE);
+		{
+			// The PC build (x86 GCC) draws the last argument first; netgames need the same order here.
+			const INT32 rndz = P_RandomRange(48, 256);
+			const INT32 rndy = P_RandomRange(-256, 256);
+			const INT32 rndx = P_RandomRange(-256, 256);
+			particle = P_SpawnMobj(actor->x + (rndx<<FRACBITS), actor->y + (rndy<<FRACBITS), actor->z + (rndz<<FRACBITS), MT_MEMENTOSPARTICLE);
+		}
 		particle->frame = 0;
 		particle->color = ((i%2) ? (SKINCOLOR_RED) : (SKINCOLOR_BLACK));
 		particle->destscale = 1;
@@ -8947,7 +8967,12 @@ void A_ReaperThinker(mobj_t *actor)
 		// Spawn particles as we grow out of the floor, ゴ ゴ ゴ ゴ
 		for (; i<16; i++)
 		{
-			particle = P_SpawnMobj(actor->x + (P_RandomRange(-60, 60)<<FRACBITS), actor->y + (P_RandomRange(-60, 60)<<FRACBITS), actor->z, MT_THOK);
+			{
+				// The PC build (x86 GCC) draws the last argument first; netgames need the same order here.
+				const INT32 rndy = P_RandomRange(-60, 60);
+				const INT32 rndx = P_RandomRange(-60, 60);
+				particle = P_SpawnMobj(actor->x + (rndx<<FRACBITS), actor->y + (rndy<<FRACBITS), actor->z, MT_THOK);
+			}
 			particle->momz = 20<<FRACBITS;
 			particle->color = ((i%2 !=0) ? (SKINCOLOR_RED) : (SKINCOLOR_BLACK));
 			particle->frame = 0;
@@ -9103,11 +9128,17 @@ void A_FlameParticle(mobj_t *actor)
 		return;
 #endif
 
-	par = P_SpawnMobj(
-		actor->x + (P_RandomRange(-rad, rad)<<FRACBITS),
-		actor->y + (P_RandomRange(-rad, rad)<<FRACBITS),
-		actor->z + (P_RandomRange(hei/2, hei)<<FRACBITS),
-		actor->info->painchance);
+	{
+		// The PC build (x86 GCC) draws the last argument first; netgames need the same order here.
+		const INT32 rndz = P_RandomRange(hei/2, hei);
+		const INT32 rndy = P_RandomRange(-rad, rad);
+		const INT32 rndx = P_RandomRange(-rad, rad);
+		par = P_SpawnMobj(
+			actor->x + (rndx<<FRACBITS),
+			actor->y + (rndy<<FRACBITS),
+			actor->z + (rndz<<FRACBITS),
+			actor->info->painchance);
+	}
 	par->momz = actor->scale<<1;
 }
 
