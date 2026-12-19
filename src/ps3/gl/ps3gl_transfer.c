@@ -90,6 +90,7 @@ void ps3gl_copy_color_rows(ps3gl_texture_t *t, GLint xoff, GLint yoff,
 
     if (!ctx || !s_rt_valid || !t || !t->data || w <= 0 || h <= 0) return;
     ps3gl_atlas_evict(t);
+    t->alpha_class = PS3GL_ALPHA_ANY;
     if (xoff <= 0 && yoff <= 0 && xoff + w >= (GLint)t->width && yoff + h >= (GLint)t->height) {
         t->flipped = 1;
         ps3gl_flip_gen++;

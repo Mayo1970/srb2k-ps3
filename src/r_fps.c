@@ -575,6 +575,9 @@ void R_ApplyLevelInterpolators(fixed_t frac)
 		case LVLINTERP_SideScroll:
 			interp->sidescroll.side->textureoffset = R_LerpFixed(interp->sidescroll.oldtextureoffset, interp->sidescroll.baktextureoffset, frac);
 			interp->sidescroll.side->rowoffset = R_LerpFixed(interp->sidescroll.oldrowoffset, interp->sidescroll.bakrowoffset, frac);
+#ifdef _PS3
+			PS3_SideChanged(interp->sidescroll.side);
+#endif
 			break;
 		case LVLINTERP_Polyobj:
 			for (ii = 0; ii < interp->polyobj.vertices_size; ii++)
@@ -630,6 +633,9 @@ void R_RestoreLevelInterpolators(void)
 		case LVLINTERP_SideScroll:
 			interp->sidescroll.side->textureoffset = interp->sidescroll.baktextureoffset;
 			interp->sidescroll.side->rowoffset = interp->sidescroll.bakrowoffset;
+#ifdef _PS3
+			PS3_SideChanged(interp->sidescroll.side);
+#endif
 			break;
 		case LVLINTERP_Polyobj:
 			for (ii = 0; ii < interp->polyobj.vertices_size; ii++)

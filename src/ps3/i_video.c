@@ -41,6 +41,10 @@ consvar_t cv_vidwait = {"vid_wait", "On", CV_SAVE|CV_CALL|CV_NOINIT, CV_OnOff, I
 static void PS3_AtlasChanged(void);
 // Switches for A/B runs on hardware: 2D texture atlas, batched opaque sprites.
 consvar_t cv_ps3atlas = {"ps3_atlas", "On", CV_CALL, CV_OnOff, PS3_AtlasChanged, 0, NULL, NULL, 0, 0, NULL};
+// Kept walls and floors (hw_main.c). Check builds each one again and logs those that went stale.
+static CV_PossibleValue_t keep_cons_t[] = {{0, "Off"}, {1, "On"}, {2, "Check"}, {0, NULL}};
+consvar_t cv_ps3keep = {"ps3_keep", "On", 0, keep_cons_t, NULL, 0, NULL, NULL, 0, 0, NULL};
+consvar_t cv_ps3zcull = {"ps3_zcull", "On", 0, CV_OnOff, NULL, 0, NULL, NULL, 0, 0, NULL};
 consvar_t cv_ps3sprbatch = {"ps3_sprbatch", "On", 0, CV_OnOff, NULL, 0, NULL, NULL, 0, 0, NULL};
 
 static void PS3_AtlasChanged(void)

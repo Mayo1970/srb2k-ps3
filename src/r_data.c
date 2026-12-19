@@ -479,6 +479,9 @@ void R_LoadTextures(void)
 
 	for (i = 0; i < numtextures; i++)
 		texturetranslation[i] = i;
+#ifdef _PS3
+	PS3_AllChanged();
+#endif
 
 	for (i = 0, w = 0; w < numwadfiles; w++)
 	{

@@ -11,22 +11,17 @@ void main(
 
     uniform sampler2D tex0,
 
-    out float4 oColor : COLOR
+    out half4 oColor : COLOR
 )
 {
-    float depth = R_FragDepth(depth2);
     const float freq = 0.025;
     const float amp = 0.025;
     const float speed = 2.0;
     const float pi = 3.14159;
-    float z = depth / 2.0;
-    float a = -pi * (z * freq) + (light.w * speed);
-    float sdistort = sin(a) * amp;
-    float cdistort = cos(a) * amp;
-    float4 texel = tex2D(tex0, float2(tc0.x - sdistort, tc0.y - cdistort));
-    float4 base_color = texel * poly;
-    float4 final_color = R_SoftwareTint(base_color, tint);
-    final_color = R_SoftwareFade(final_color, fade, light, depth);
-    final_color.a = texel.a * poly.a;
-    oColor = final_color;
+    float a = depth2 * (-pi * freq * 0.25) + light.w * speed;
+    float2 distort = float2(sin(a), cos(a)) * amp;
+    half4 base_color = tex2D(tex0, tc0 - distort) * poly;
+    base_color.rgb = R_SoftwareTint(base_color.rgb, tint);
+    oColor.rgb = lerp(base_color.rgb, fade.rgb, R_DoomDarkness(light, depth2));
+    oColor.a = base_color.a;
 }

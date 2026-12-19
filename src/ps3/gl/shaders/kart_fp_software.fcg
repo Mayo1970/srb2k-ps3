@@ -1,24 +1,19 @@
-/* GLSL_SOFTWARE_FRAGMENT_SHADER: floor, wall, sprite and model programs. */
+/* GLSL_SOFTWARE_FRAGMENT_SHADER: floor, wall, sprite and model programs without a tint. */
 #include "kart_common.cgh"
 
 void main(
     float2 tc0   : TEXCOORD0,
     float4 poly  : TEXCOORD2,
-    float4 tint  : TEXCOORD3,
     float4 fade  : TEXCOORD4,
     float4 light : TEXCOORD5,
     float  depth2 : TEXCOORD6,
 
     uniform sampler2D tex0,
 
-    out float4 oColor : COLOR
+    out half4 oColor : COLOR
 )
 {
-    float depth = R_FragDepth(depth2);
-    float4 texel = tex2D(tex0, tc0);
-    float4 base_color = texel * poly;
-    float4 final_color = R_SoftwareTint(base_color, tint);
-    final_color = R_SoftwareFade(final_color, fade, light, depth);
-    final_color.a = texel.a * poly.a;
-    oColor = final_color;
+    half4 base_color = tex2D(tex0, tc0) * poly;
+    oColor.rgb = lerp(base_color.rgb, fade.rgb, R_DoomDarkness(light, depth2));
+    oColor.a = base_color.a;
 }

@@ -107,6 +107,9 @@ subsector_t *subsectors;
 node_t *nodes;
 line_t *lines;
 side_t *sides;
+#ifdef _PS3
+ps3stamps_t ps3_stamps;
+#endif
 mapthing_t *mapthings;
 INT32 numstarposts;
 boolean levelloading;
@@ -737,6 +740,9 @@ static void P_LoadRawSectors(UINT8 *data, size_t i)
 #ifdef _PS3
 		ss->ps3lightsig = 0;
 		ss->ps3lightview = 0;
+		ss->ps3listcount = 0;
+		ss->ps3sig = 0;
+		ss->ps3sigview = ss->ps3sigchanged = 0;
 		ss->ps3precipstamp = 0;
 #endif
 		ss->attached = NULL;
@@ -1270,6 +1276,10 @@ static void P_LoadRawLineDefs(UINT8 *data, size_t i)
 		ld->frontsector = ld->backsector = NULL;
 		ld->validcount = 0;
 		ld->firsttag = ld->nexttag = -1;
+#ifdef _PS3
+		ld->firstspecial = -1;
+		ld->nextspecial = -2;
+#endif
 		ld->callcount = 0;
 		// killough 11/98: fix common wad errors (missing sidedefs):
 
@@ -3147,6 +3157,12 @@ boolean P_SetupLevel(boolean skipprecip)
 		P_MapStart();
 		P_PrepareThings(lastloadedmaplumpnum + ML_THINGS);
 	}
+
+#ifdef _PS3
+	Z_Calloc((numsides + 1) * sizeof (*ps3_stamps.side), PU_LEVEL, &ps3_stamps.side);
+	Z_Calloc((numlines + 1) * sizeof (*ps3_stamps.line), PU_LEVEL, &ps3_stamps.line);
+	PS3_AllChanged();
+#endif
 
 	P_ResetDynamicSlopes();
 

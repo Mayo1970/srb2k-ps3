@@ -8,10 +8,10 @@ void main(
     float4 light : TEXCOORD5,
     float  depth2 : TEXCOORD6,
 
-    out float4 oColor : COLOR
+    out half4 oColor : COLOR
 )
 {
-    float depth = R_FragDepth(depth2);
-    float4 final_color = R_SoftwareTint(color, tint);
-    oColor = R_SoftwareFade(final_color, fade, light, depth);
+    half4 base_color = color;
+    base_color.rgb = R_SoftwareTint(base_color.rgb, tint);
+    oColor = lerp(base_color, fade, R_DoomDarkness(light, depth2));
 }

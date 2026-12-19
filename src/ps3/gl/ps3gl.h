@@ -37,7 +37,8 @@
 #define PS3GL_KART_FP_WATER     2
 #define PS3GL_KART_FP_FOG       3
 #define PS3GL_KART_FP_SKY       4
-#define PS3GL_KART_FP_COUNT     5
+#define PS3GL_KART_FP_SOFTWARE_TINT 5 /* kart_fp picks it when a software draw has a tint */
+#define PS3GL_KART_FP_COUNT     6
 
 /* poly_color, tint_color, fade_color, light_params; uniform location = slot * 4 + component */
 #define PS3GL_UNIFORM_SLOTS     4
@@ -99,6 +100,11 @@ typedef char ps3gl_vertex24_size_check[(sizeof(ps3gl_vertex24_t) == PS3GL_VERTEX
 #define PS3GL_VATTR_TC1_OFF     24
 #define PS3GL_VATTR_COLOR_OFF   32
 
+/* What every texel alpha of a texture is. */
+#define PS3GL_ALPHA_ANY         0
+#define PS3GL_ALPHA_BINARY      1 /* 0 or 255 */
+#define PS3GL_ALPHA_OPAQUE      2 /* 255 */
+
 /* Texture slot */
 typedef struct {
     int             glname;     /* -1 = free */
@@ -115,6 +121,7 @@ typedef struct {
     uint8_t         flipped;    /* rows stored top-down by a colour buffer copy; draws sample t' = 1 - t */
     gcmTexture      gcm_tex;
     int             dirty;
+    uint8_t         alpha_class; /* PS3GL_ALPHA_*; code that writes texels another way sets ANY */
     uint8_t         atlas_page; /* 2D atlas page + 1 holding a copy, 0 = none */
     uint16_t        atlas_x, atlas_y; /* padded slot origin in the page */
 } ps3gl_texture_t;
@@ -319,13 +326,15 @@ void ps3gl_apply_states(void);
 void ps3gl_apply_matrices(void);
 void ps3gl_apply_textures(void);
 void ps3gl_apply_shader(void);
+void ps3gl_kart_constants(const ps3gl_program_t *p, float out[PS3GL_UNIFORM_SLOTS][4]);
 /* Binds the current Kart program's FP only; the model path binds its own VP. */
 void ps3gl_bind_program_fp(void);
 
 /* Vertex ring buffer */
 ps3gl_vertex_t *ps3gl_vring_alloc(int count, uint32_t *out_offset);
 void *ps3gl_vring_alloc_bytes(uint32_t bytes, uint32_t align, uint32_t *out_offset);
-int ps3gl_cring_alloc(uint32_t bytes, uint64_t *out_ea, uint32_t *out_io_off);
+int ps3gl_cring_open(uint64_t *out_ea, uint32_t *out_io_off, uint32_t *out_cap);
+void ps3gl_cring_commit(uint32_t bytes);
 uint32_t ps3gl_gl_to_gcm_prim(GLenum mode);
 
 /* Texture helpers */
@@ -340,6 +349,11 @@ extern int ps3gl_mode2d;
 extern int ps3gl_atlas_on;
 extern ps3gl_texture_t *ps3gl_tex0_override; /* sampled on TMU 0 instead of the bound texture */
 void ps3gl_Set2DMode(int on);
+
+/* Video memory counters for the log; fixed = frame buffers, vertex ring and atlas. */
+void ps3gl_vram_fixed(uint32_t bytes);
+void ps3gl_vram_failed(uint32_t bytes);
+uint32_t ps3gl_ModelBytes(void);
 int ps3gl_atlas_slot(ps3gl_texture_t *t, float *au, float *av, float *su, float *sv);
 void ps3gl_atlas_evict(ps3gl_texture_t *t);
 ps3gl_texture_t *ps3gl_atlas_page_texture(int page);

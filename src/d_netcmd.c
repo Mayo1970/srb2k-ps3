@@ -846,6 +846,8 @@ void D_RegisterClientCommands(void)
 	CV_RegisterVar(&cv_ps3perffine);
 	CV_RegisterVar(&cv_ps3atlas);
 	CV_RegisterVar(&cv_ps3sprbatch);
+	CV_RegisterVar(&cv_ps3keep);
+	CV_RegisterVar(&cv_ps3zcull);
 	CV_RegisterVar(&cv_ps3spubatch);
 #endif
 	CV_RegisterVar(&cv_playername);

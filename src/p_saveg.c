@@ -895,6 +895,9 @@ static void P_NetUnArchiveWorld(void)
 		if (diff2 & LD_S2MIDTEX)
 			si->midtexture = READINT32(get);
 	}
+#ifdef _PS3
+	PS3_AllChanged();
+#endif
 
 	save_p = get;
 }

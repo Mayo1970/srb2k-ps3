@@ -84,6 +84,24 @@ extern line_t *lines;
 extern size_t numsides;
 extern side_t *sides;
 
+#ifdef _PS3
+// When the walls' data last changed, counted in views drawn, for the kept walls (hw_main.c).
+// Every write to a side or line after level setup must be followed by its PS3_*Changed.
+typedef struct
+{
+	UINT32 view; // 0 is never a view
+	UINT32 *side, *line; // one each, NULL between levels
+	UINT32 sidemax, linemax; // the latest of those
+	UINT32 texanim; // a texture animation's frame
+	UINT32 all; // goes up when everything kept must be made again
+} ps3stamps_t;
+extern ps3stamps_t ps3_stamps;
+
+#define PS3_SideChanged(sd) do { if (ps3_stamps.side) ps3_stamps.side[(sd) - sides] = ps3_stamps.sidemax = ps3_stamps.view; } while (0)
+#define PS3_LineChanged(ld) do { if (ps3_stamps.line) ps3_stamps.line[(ld) - lines] = ps3_stamps.linemax = ps3_stamps.view; } while (0)
+#define PS3_AllChanged() (ps3_stamps.all++)
+#endif
+
 //
 // POV data.
 //

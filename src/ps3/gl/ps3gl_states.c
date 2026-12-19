@@ -309,7 +309,9 @@ void ps3gl_Clear(GLbitfield mask)
         uint32_t ds  = (z24 << 8) | (ps3gl.rs.clear_stencil & 0xFF);
         rsxSetClearDepthStencil(ctx, ds);
         if (mask & GL_DEPTH_BUFFER_BIT)   gcm_mask |= GCM_CLEAR_Z;
-        if (mask & GL_STENCIL_BUFFER_BIT) gcm_mask |= GCM_CLEAR_S;
+        /* Only a clear of depth and stencil together is fast and fills the Z-cull memory again. */
+        if ((mask & GL_STENCIL_BUFFER_BIT) || !ps3gl.rs.stencil_enable)
+            gcm_mask |= GCM_CLEAR_S;
     }
 
     if (gcm_mask)
@@ -389,16 +391,58 @@ void ps3gl_states_init(void)
 
 void ps3gl_states_shutdown(void) { ps3gl_flush_pending(); }
 
+/* 1 if each pixel of the next draw that passes the alpha test has alpha 1, 2 if all pixels have. */
+static int solid_alpha(void)
+{
+    const ps3gl_texture_t *t = ps3gl.tmu[0].bound;
+    const ps3gl_program_t *p;
+
+    if (!ps3gl.current_program || !t || !t->data || t->remap != PS3GL_TEX_REMAP_IDENTITY) return 0;
+    p = &ps3gl.programs[ps3gl.current_program - 1];
+    if ((p->fp_index != PS3GL_KART_FP_SOFTWARE && p->fp_index != PS3GL_KART_FP_WATER)
+        || p->uniforms[0][3] != 1.0f)
+        return 0;
+    if (t->alpha_class == PS3GL_ALPHA_OPAQUE) return 2;
+    return t->alpha_class == PS3GL_ALPHA_BINARY
+        && t->min_filter == GCM_TEXTURE_NEAREST && t->mag_filter == GCM_TEXTURE_NEAREST
+        && ps3gl.rs.alpha_test_enable
+        && (ps3gl.rs.alpha_func == GCM_GREATER
+            || (ps3gl.rs.alpha_func == GCM_NOTEQUAL && ps3gl.rs.alpha_ref == 0));
+}
+
+/* Alpha test stops early depth rejection and blending reads the colour buffer:
+ * leave both off when they cannot change the picture. */
+static uint32_t pick_alpha_states(int *blend, int *test)
+{
+    static int last_blend, last_test;
+    const int solid = solid_alpha();
+    const uint16_t src = ps3gl.rs.blend_src, dst = ps3gl.rs.blend_dst;
+    const uint32_t func = ps3gl.rs.alpha_func;
+    uint32_t d = 0;
+
+    *blend = ps3gl.rs.blend_enable && !(src == GCM_ONE && dst == GCM_ZERO)
+        && !(solid && src == GCM_SRC_ALPHA && (dst == GCM_ZERO || dst == GCM_ONE_MINUS_SRC_ALPHA));
+    *test = ps3gl.rs.alpha_test_enable && !(solid == 2 && ps3gl.rs.alpha_ref < 255
+        && (func == GCM_GREATER || func == GCM_NOTEQUAL));
+    if (*blend != last_blend) d |= PS3GL_DIRTY_BLEND;
+    if (*test != last_test) d |= PS3GL_DIRTY_ALPHA;
+    last_blend = *blend;
+    last_test = *test;
+    return d;
+}
+
 void ps3gl_apply_states(void)
 {
     gcmContextData *ctx = ps3gl_get_ctx();
-    uint32_t d = ps3gl.dirty;
-    if (d == 0) return;
+    int blend, alpha_test;
+    uint32_t d;
     if (!ctx) return;
+    d = ps3gl.dirty | pick_alpha_states(&blend, &alpha_test);
+    if (d == 0) return;
 
     if (d & PS3GL_DIRTY_BLEND) {
-        rsxSetBlendEnable(ctx, ps3gl.rs.blend_enable);
-        if (ps3gl.rs.blend_enable) {
+        rsxSetBlendEnable(ctx, blend);
+        if (blend) {
             rsxSetBlendFunc(ctx, ps3gl.rs.blend_src, ps3gl.rs.blend_dst,
                             ps3gl.rs.blend_src, ps3gl.rs.blend_dst);
             rsxSetBlendEquation(ctx, GCM_FUNC_ADD, GCM_FUNC_ADD);
@@ -406,15 +450,21 @@ void ps3gl_apply_states(void)
     }
 
     if (d & PS3GL_DIRTY_ALPHA) {
-        rsxSetAlphaTestEnable(ctx, ps3gl.rs.alpha_test_enable);
-        if (ps3gl.rs.alpha_test_enable) {
+        rsxSetAlphaTestEnable(ctx, alpha_test);
+        if (alpha_test) {
             rsxSetAlphaFunc(ctx, ps3gl.rs.alpha_func, ps3gl.rs.alpha_ref);
         }
     }
 
     if (d & PS3GL_DIRTY_DEPTH) {
-        rsxSetDepthTestEnable(ctx, ps3gl.rs.depth_test_enable);
-        rsxSetDepthFunc(ctx, ps3gl.rs.depth_func);
+        const uint32_t func = ps3gl.rs.depth_func;
+        const int always = func == GCM_ALWAYS;
+        /* The Z-cull memory holds the farthest depth, so it is only right while depth gets nearer.
+         * Sky and HUD use ALWAYS without writes: the same as no test, and Z-cull stays valid. */
+        rsxSetDepthTestEnable(ctx, ps3gl.rs.depth_test_enable && !(always && !ps3gl.rs.depth_mask));
+        if (ps3gl.rs.depth_test_enable && ps3gl.rs.depth_mask && func != GCM_LESS && func != GCM_LEQUAL)
+            rsxSetZCullInvalidate(ctx);
+        rsxSetDepthFunc(ctx, func);
         rsxSetDepthWriteEnable(ctx, ps3gl.rs.depth_mask);
     }
 

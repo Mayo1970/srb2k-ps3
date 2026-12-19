@@ -1,6 +1,8 @@
 #ifndef PS3_PERF_H
 #define PS3_PERF_H
 
+#include <stdint.h>
+
 #include "../command.h"
 
 enum {
@@ -64,6 +66,12 @@ enum {
     PS3_PERF_CNT_NODEKIND,   // neighbours in draw order that differ in kind or blend
     PS3_PERF_CNT_NODETEX,    // ... else in texture
     PS3_PERF_CNT_NODELIGHT,  // ... else in light, colormap or alpha
+    PS3_PERF_CNT_SEGKEPT,    // segs drawn as kept
+    PS3_PERF_CNT_SEGMADE,    // segs built and kept
+    PS3_PERF_CNT_PLANEKEPT,
+    PS3_PERF_CNT_PLANEMADE,
+    PS3_PERF_CNT_KEPTKB,     // memory of the kept walls and floors
+    PS3_PERF_CNT_KEPTSTALE,  // found wrong by ps3_keep Check
     PS3_PERF_CNT_COUNT
 };
 
@@ -71,6 +79,8 @@ extern consvar_t cv_ps3perf;
 extern consvar_t cv_ps3perffine;
 extern consvar_t cv_ps3atlas;     // i_video.c
 extern consvar_t cv_ps3sprbatch;  // i_video.c
+extern consvar_t cv_ps3keep;      // i_video.c
+extern consvar_t cv_ps3zcull;     // i_video.c
 extern int ps3_perf_on;                 // mirrors cv_ps3perf.value; tested inline
 extern int ps3_perf_fine;               // per-object buckets on this frame (ps3_perffine)
 void PS3_Perf_BeginImpl(int bucket);
@@ -92,10 +102,19 @@ static inline void PS3_Perf_End(int bucket)
         PS3_Perf_EndImpl(bucket);
 }
 void PS3_Perf_Count(int counter, unsigned n);  // adds to the current frame
-void PS3_Perf_Gpu(unsigned long long ns);      // RSX time of one finished frame
+// RSX time of one finished frame, and the pixels it drew as a multiple of the screen.
+void PS3_Perf_Gpu(unsigned long long ns, double screens);
 // Names slow loads during a race: start returns 0 (end does nothing) when the probe is off.
 unsigned long long PS3_Perf_LoadStart(void);
 void PS3_Perf_LoadEnd(unsigned long long start, const char *kind, const char *name);
 void PS3_Perf_FrameEnd(void);           // once per main-loop iteration
+
+// Video memory in bytes; the fixed blocks (frame buffers, vertex ring, atlas) are only taken off free.
+typedef struct
+{
+    uint32_t textures, models, free;
+    uint32_t fails, fail_bytes; // failed allocations since boot, size of the last one
+} ps3gl_vram_stats_t;
+void ps3gl_VramStats(ps3gl_vram_stats_t *out);
 
 #endif

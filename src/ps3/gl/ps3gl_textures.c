@@ -2,6 +2,7 @@
 
 #include "ps3gl.h"
 #include "../ps3_platform.h"
+#include "../ps3_perf.h"
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -15,7 +16,38 @@ int ps3gl_atlas_on = 1;
 ps3gl_texture_t *ps3gl_tex0_override;
 
 static void build_gcm_texture(ps3gl_texture_t *t);
+static void texture_free(ps3gl_texture_t *t);
+static void atlas_init(void);
 static void atlas_shutdown(void);
+
+/* Video memory use, for the log. */
+static uint32_t s_tex_bytes, s_fixed_bytes;
+static uint32_t s_fails, s_fail_bytes;
+
+void ps3gl_vram_fixed(uint32_t bytes)
+{
+    s_fixed_bytes += bytes;
+}
+
+void ps3gl_vram_failed(uint32_t bytes)
+{
+    s_fails++;
+    s_fail_bytes = bytes;
+}
+
+void ps3gl_VramStats(ps3gl_vram_stats_t *out)
+{
+    gcmConfiguration config;
+    uint32_t used;
+
+    gcmGetConfiguration(&config);
+    out->textures = s_tex_bytes;
+    out->models   = ps3gl_ModelBytes();
+    used = out->textures + out->models + s_fixed_bytes;
+    out->free       = used < config.localSize ? config.localSize - used : 0;
+    out->fails      = s_fails;
+    out->fail_bytes = s_fail_bytes;
+}
 
 /* Opaque black: what GLSL reads from a sampler with no texture bound. */
 static void create_dummy_texture(void)
@@ -62,16 +94,14 @@ void ps3gl_textures_init(void)
     ps3gl.tex_next_name = 1;
     ps3gl.tex_search_hint = 0;
     create_dummy_texture();
+    atlas_init();
 }
 
 void ps3gl_textures_shutdown(void)
 {
     ps3gl_flush_pending();
     for (int i = 0; i < PS3GL_MAX_TEXTURES; i++) {
-        if (ps3gl.textures[i].data) {
-            rsxFree(ps3gl.textures[i].data);
-            ps3gl.textures[i].data = NULL;
-        }
+        texture_free(&ps3gl.textures[i]);
         ps3gl.textures[i].glname = -1;
     }
     if (s_dummy_texture.data) {
@@ -90,6 +120,16 @@ ps3gl_texture_t *ps3gl_texture_find(GLuint name)
     if (name == 0 || name > PS3GL_MAX_TEXTURES) return NULL;
     t = &ps3gl.textures[name - 1];
     return t->glname == (int)name ? t : NULL;
+}
+
+static uint32_t mip_level_offset(uint32_t pitch, uint32_t h0, int level);
+
+static void texture_free(ps3gl_texture_t *t)
+{
+    if (!t->data) return;
+    s_tex_bytes -= mip_level_offset((uint32_t)t->width * 4, t->height, t->max_levels);
+    rsxFree(t->data);
+    t->data = NULL;
 }
 
 static void texture_init_slot(ps3gl_texture_t *t, GLuint name)
@@ -166,10 +206,7 @@ void ps3gl_DeleteTextures(GLsizei n, const GLuint *textures)
                 }
             }
             ps3gl_atlas_evict(t);
-            if (t->data) {
-                rsxFree(t->data);
-                t->data = NULL;
-            }
+            texture_free(t);
             t->glname = -1;
         }
     }
@@ -295,6 +332,18 @@ static void convert_pixels(uint8_t *dst, uint32_t dst_stride, const uint8_t *src
     }
 }
 
+static uint8_t alpha_class(const uint8_t *rgba, size_t texels)
+{
+    uint8_t c = PS3GL_ALPHA_OPAQUE;
+    for (size_t i = 0; i < texels; i++) {
+        uint8_t a = rgba[i * 4 + 3];
+        if (a == 255) continue;
+        if (a) return PS3GL_ALPHA_ANY;
+        c = PS3GL_ALPHA_BINARY;
+    }
+    return c;
+}
+
 /* Mip chain helpers. RSX linear textures describe the whole chain from ONE width/height/
  * pitch/offset -- every level uses the BASE level's pitch, only row count shrinks. NOT tightly packed, don't "fix" it into being so. */
 
@@ -344,10 +393,8 @@ static void build_gcm_texture(ps3gl_texture_t *t)
 static int texture_storage(ps3gl_texture_t *t, GLsizei width, GLsizei height, int levels)
 {
     if (t->data && (t->width != (uint16_t)width || t->height != (uint16_t)height
-                    || t->max_levels < levels)) {
-        rsxFree(t->data);
-        t->data = NULL;
-    }
+                    || t->max_levels < levels))
+        texture_free(t);
 
     t->width  = (uint16_t)width;
     t->height = (uint16_t)height;
@@ -360,11 +407,13 @@ static int texture_storage(ps3gl_texture_t *t, GLsizei width, GLsizei height, in
         if (!t->data) {
             printf("[ps3gl] WARNING: failed to allocate %u bytes for texture %d\n",
                    size, t->glname);
+            ps3gl_vram_failed(size);
             t->max_levels = 0;
             return 0;
         }
         rsxAddressToOffset(t->data, &t->offset);
         t->max_levels = (uint8_t)levels;
+        s_tex_bytes += size;
     }
     return 1;
 }
@@ -396,7 +445,11 @@ static void tex_image(ps3gl_texture_t *t, GLint level, GLint internalformat,
         int src_bpp = gl_format_bpp(format);
         convert_pixels(t->data + lvl_off, pitch, (const uint8_t *)pixels,
                        width, height, src_bpp, format);
+        uint8_t c = src_bpp == 4 ? alpha_class((const uint8_t *)pixels, (size_t)width * height)
+                                 : PS3GL_ALPHA_ANY;
+        if (level == 0 || c < t->alpha_class) t->alpha_class = c;
     } else {
+        t->alpha_class = PS3GL_ALPHA_ANY;
         memset(t->data + lvl_off, 0, pitch * mip_level_dim(t->height, level));
     }
 
@@ -490,6 +543,7 @@ void ps3gl_TexSubImage2D(GLenum target, GLint level, GLint xoff, GLint yoff,
     ps3gl_texture_t *t = ps3gl.tmu[ps3gl.active_tmu].bound;
     if (!t || !t->data) return;
     ps3gl_atlas_evict(t);
+    t->alpha_class = PS3GL_ALPHA_ANY;
 
     int src_bpp = gl_format_bpp(format);
     const uint8_t *src = (const uint8_t *)pixels;
@@ -531,6 +585,7 @@ uint8_t *ps3gl_TexturePixels(GLuint name, uint32_t *pitch)
 {
     ps3gl_flush_pending();
     ps3gl_texture_t *t = ps3gl_texture_find(name);
+    if (t) t->alpha_class = PS3GL_ALPHA_ANY; /* the caller writes the texels */
     if (pitch) *pitch = t ? (uint32_t)t->width * 4 : 0;
     return t ? t->data : NULL;
 }
@@ -546,6 +601,7 @@ void ps3gl_CopyTexImage2D(GLenum target, GLint level, GLenum internalformat,
     ps3gl_atlas_evict(t);
     if (!texture_storage(t, w, h, 1)) return;
     t->num_levels = 1;
+    t->alpha_class = PS3GL_ALPHA_ANY;
     t->remap = gl_format_remap((GLint)internalformat);
     t->flipped = 0;
     ps3gl_flip_gen++;
@@ -769,15 +825,17 @@ static void atlas_shutdown(void)
         ps3gl.textures[i].atlas_page = 0;
 }
 
-static atlas_page_t *atlas_new_page(uint8_t min_filter, uint8_t mag_filter)
+static atlas_page_t *atlas_new_page(void)
 {
     atlas_page_t *p = (atlas_page_t *)calloc(1, sizeof(*p));
     if (!p) return NULL;
     p->tex.data = (uint8_t *)rsxMemalign(128, ATLAS_PITCH * ATLAS_SIZE);
     if (!p->tex.data) {
+        ps3gl_vram_failed(ATLAS_PITCH * ATLAS_SIZE);
         free(p);
         return NULL;
     }
+    ps3gl_vram_fixed(ATLAS_PITCH * ATLAS_SIZE);
     rsxAddressToOffset(p->tex.data, &p->tex.offset);
     p->tex.glname     = -3;
     p->tex.width      = ATLAS_SIZE;
@@ -787,12 +845,20 @@ static atlas_page_t *atlas_new_page(uint8_t min_filter, uint8_t mag_filter)
     p->tex.max_levels = 1;
     p->tex.wrap_s     = GCM_TEXTURE_CLAMP_TO_EDGE;
     p->tex.wrap_t     = GCM_TEXTURE_CLAMP_TO_EDGE;
-    p->tex.min_filter = min_filter;
-    p->tex.mag_filter = mag_filter;
+    p->tex.min_filter = GCM_TEXTURE_NEAREST;
+    p->tex.mag_filter = GCM_TEXTURE_NEAREST;
     p->tex.remap      = PS3GL_TEX_REMAP_IDENTITY;
     build_gcm_texture(&p->tex);
     p->tex.dirty = 1;
     return p;
+}
+
+/* Taken once, before the textures fill the VRAM. A draw must never allocate a page:
+ * with the VRAM full, each 2D draw would search the whole heap again. */
+static void atlas_init(void)
+{
+    for (int i = 0; i < ATLAS_MAX_PAGES; i++)
+        s_pages[i] = atlas_new_page();
 }
 
 void ps3gl_atlas_evict(ps3gl_texture_t *t)
@@ -897,9 +963,11 @@ int ps3gl_atlas_slot(ps3gl_texture_t *t, float *au, float *av, float *su, float 
     ph = (uint16_t)(t->height + 2);
     for (pi = 0; pi < ATLAS_MAX_PAGES; pi++) {
         atlas_page_t *p = s_pages[pi];
-        if (!p) {
-            p = s_pages[pi] = atlas_new_page(t->min_filter, t->mag_filter);
-            if (!p) return 0;
+        if (!p) continue;
+        if (p->num_shelves == 0) { /* still empty: takes the filter of its first texture */
+            p->tex.min_filter = t->min_filter;
+            p->tex.mag_filter = t->mag_filter;
+            p->tex.dirty = 1;
         }
         if (p->tex.min_filter != t->min_filter || p->tex.mag_filter != t->mag_filter)
             continue;

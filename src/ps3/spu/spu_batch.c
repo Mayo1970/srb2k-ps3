@@ -10,6 +10,8 @@
 #define SPUBATCH_HASH_SIZE 2048u
 #define SPUBATCH_DMA_BYTES 8192u
 #define SPUBATCH_VERTS_PER_CHUNK 400u
+#define SPUBATCH_OUT_VERTS 336u /* 336 * 24 bytes is a multiple of 16 */
+#define SPUBATCH_POLL_TICKS 160u /* about 2 us of the 80 MHz decrementer */
 #define SPUBATCH_RECORD_CHUNK 64u
 
 #define TAG_JOB 0
@@ -35,39 +37,28 @@ typedef struct {
     uint32_t color;
 } spubatch_vertex24_t;
 
-/* Each stream owns its two staging buffers and tags, so the vertex and index streams never share LS. */
-typedef struct {
-    uint64_t ea;
-    uint8_t *buf[2];
-    uint32_t tag[2];
-    uint32_t buf_size;
-    uint32_t capacity;
-    uint32_t cursor;
-    uint32_t used;
-    uint32_t base_off;
-    uint32_t active;
-    uint32_t busy[2];
-} spubatch_writer_t;
-
 static spubatch_job_t job __attribute__((aligned(128)));
 static spubatch_status_t status __attribute__((aligned(128)));
 static spubatch_key_t classes[SPUBATCH_MAX_CLASSES] __attribute__((aligned(128)));
 static spubatch_poly_t polys[SPUBATCH_MAX_POLYS] __attribute__((aligned(128)));
 static uint16_t hash_table[SPUBATCH_HASH_SIZE] __attribute__((aligned(128)));
 static uint32_t class_counts[SPUBATCH_MAX_CLASSES] __attribute__((aligned(128)));
+static uint32_t class_color[SPUBATCH_MAX_CLASSES] __attribute__((aligned(128)));
 static uint32_t class_prefix[SPUBATCH_MAX_CLASSES] __attribute__((aligned(128)));
 static uint32_t class_cursor[SPUBATCH_MAX_CLASSES] __attribute__((aligned(128)));
 static uint16_t class_order[SPUBATCH_MAX_CLASSES] __attribute__((aligned(128)));
-static uint16_t class_rank[SPUBATCH_MAX_CLASSES] __attribute__((aligned(128)));
 static uint32_t sorted_order[SPUBATCH_MAX_POLYS] __attribute__((aligned(128)));
 static uint8_t key_window[SPUBATCH_DMA_BYTES] __attribute__((aligned(128)));
 static uint8_t vert_window[2][SPUBATCH_DMA_BYTES] __attribute__((aligned(128)));
-static uint8_t out_window[2][SPUBATCH_DMA_BYTES] __attribute__((aligned(128)));
-static uint8_t idx_window[2][SPUBATCH_IDX_DMA_BYTES] __attribute__((aligned(128)));
+static spubatch_vertex24_t out_window[2][SPUBATCH_OUT_VERTS] __attribute__((aligned(128)));
+static uint16_t idx_window[2][SPUBATCH_IDX_DMA_BYTES / 2u] __attribute__((aligned(128)));
 static spubatch_record_t record_window[SPUBATCH_RECORD_CHUNK] __attribute__((aligned(128)));
-static uint8_t zero_pad[128] __attribute__((aligned(128)));
+static spubatch_progress_t progress __attribute__((aligned(128)));
 
 static uint32_t num_classes;
+static uint32_t polys_done, verts_done;
+static uint32_t out_active, out_count, out_cursor; /* vertices in the window, bytes already sent */
+static uint32_t idx_active, idx_count, idx_cursor, idx_base;
 static uint32_t record_window_count;
 static uint32_t records_written;
 
@@ -180,6 +171,22 @@ static int class_less(uint16_t a_id, uint16_t b_id)
     return 0;
 }
 
+/* Keeps class_order sorted as classes appear, so nothing is left to sort when the PPE waits. */
+static void order_class(uint16_t id)
+{
+    uint32_t low = 0, high = id, i;
+    while (low < high) {
+        uint32_t mid = (low + high) >> 1;
+        if (class_less(id, class_order[mid]))
+            high = mid;
+        else
+            low = mid + 1u;
+    }
+    for (i = id; i > low; i--)
+        class_order[i] = class_order[i - 1u];
+    class_order[low] = id;
+}
+
 static int insert_key(uint32_t index, const spubatch_key_t *key)
 {
     uint32_t slot = key_hash(key);
@@ -195,6 +202,9 @@ static int insert_key(uint32_t index, const spubatch_key_t *key)
             classes[class_id] = *key;
             hash_table[slot] = (uint16_t)(class_id + 1u);
             class_counts[class_id] = 0;
+            class_color[class_id] = (key->flags & job.flag_modulated)
+                ? key->poly : job.initial_color;
+            order_class((uint16_t)class_id);
             break;
         }
         class_id = (uint32_t)entry - 1u;
@@ -211,78 +221,109 @@ static int insert_key(uint32_t index, const spubatch_key_t *key)
     return 1;
 }
 
-static int load_keys(void)
+static int flush_vertices(uint32_t bytes)
 {
-    uint32_t first = 0;
-    num_classes = 0;
-    memset(hash_table, 0, sizeof(hash_table));
-    memset(class_counts, 0, sizeof(class_counts));
-    while (first < job.num_polys) {
-        uint32_t count = job.num_polys - first;
-        uint32_t max_count = SPUBATCH_DMA_BYTES / sizeof(spubatch_key_t);
-        uint32_t bytes, i;
-        const spubatch_key_t *keys;
-        if (count > max_count)
-            count = max_count;
-        bytes = count * sizeof(spubatch_key_t);
-        if (!dma_get(key_window, job.keys_ea + (uint64_t)first * sizeof(spubatch_key_t),
-                bytes, TAG_KEY))
-            return SPUBATCH_RESULT_BAD_JOB;
-        keys = (const spubatch_key_t *)key_window;
-        for (i = 0; i < count; i++) {
-            const spubatch_key_t *key = &keys[i];
-            if ((key->bits & SPUBATCH_KEY_INVALID_VERTS) || (key->bits & ~1u)
-                || key->verts_index > job.num_verts
-                || (uint32_t)key->num_verts > job.num_verts - key->verts_index)
-                return SPUBATCH_RESULT_INPUT;
-            if (!insert_key(first + i, key))
-                return SPUBATCH_RESULT_CAPACITY;
+    if (!bytes)
+        return 1;
+    if (bytes > job.out_cap || out_cursor > job.out_cap - bytes)
+        return 0;
+    mfc_put(out_window[out_active], job.out_ea + out_cursor, bytes,
+        out_active ? TAG_OUT1 : TAG_OUT0, 0, 0);
+    out_cursor += bytes;
+    out_count = 0;
+    out_active ^= 1u;
+    wait_tag(out_active ? TAG_OUT1 : TAG_OUT0);
+    return 1;
+}
+
+/* Vertices keep their arrival order in the output; only the indices follow the sorted order. */
+static int convert_vertices(const spubatch_key_t *keys, uint32_t total)
+{
+    uint32_t chunk = total < SPUBATCH_VERTS_PER_CHUNK ? total : SPUBATCH_VERTS_PER_CHUNK;
+    uint32_t buffer_id = 0, first = 0, left = 0, color = 0, poly = polys_done;
+    int flip = 0;
+
+    if (!total)
+        return 1;
+    if (!fetch_start(vert_window[0], job.verts_ea + (uint64_t)verts_done * 20u,
+            chunk * 20u, TAG_VERT0))
+        return 0;
+    while (first < total) {
+        uint64_t ea = job.verts_ea + (uint64_t)(verts_done + first) * 20u;
+        const float *v = (const float *)(vert_window[buffer_id] + ((uint32_t)ea & 15u));
+        uint32_t next_chunk = total - first - chunk;
+        uint32_t i;
+        if (next_chunk > SPUBATCH_VERTS_PER_CHUNK)
+            next_chunk = SPUBATCH_VERTS_PER_CHUNK;
+        if (next_chunk && !fetch_start(vert_window[buffer_id ^ 1u], ea + chunk * 20u,
+                next_chunk * 20u, buffer_id ? TAG_VERT0 : TAG_VERT1))
+            return 0;
+        wait_tag(buffer_id ? TAG_VERT1 : TAG_VERT0);
+        for (i = 0; i < chunk; i++, v += 5) {
+            spubatch_vertex24_t *out;
+            while (!left) {
+                left = keys->num_verts;
+                flip = (keys->bits & 1u) != 0;
+                color = class_color[polys[poly].class_id];
+                keys++;
+                poly++;
+            }
+            left--;
+            out = &out_window[out_active][out_count];
+            out->x = v[0];
+            out->y = v[1];
+            out->z = v[2];
+            out->u0 = v[3];
+            out->v0 = flip ? 1.0f - v[4] : v[4];
+            out->color = color;
+            if (++out_count == SPUBATCH_OUT_VERTS && !flush_vertices(sizeof(out_window[0])))
+                return 0;
         }
-        first += count;
+        first += chunk;
+        chunk = next_chunk;
+        buffer_id ^= 1u;
+    }
+    return 1;
+}
+
+static uint32_t load_polys(void)
+{
+    while (polys_done < progress.num_polys) {
+        uint32_t count = progress.num_polys - polys_done;
+        uint32_t total = 0, i;
+        const spubatch_key_t *keys = (const spubatch_key_t *)key_window;
+        if (count > SPUBATCH_DMA_BYTES / sizeof(spubatch_key_t))
+            count = SPUBATCH_DMA_BYTES / sizeof(spubatch_key_t);
+        if (!dma_get(key_window, job.keys_ea + (uint64_t)polys_done * sizeof(spubatch_key_t),
+                count * sizeof(spubatch_key_t), TAG_KEY))
+            return SPUBATCH_RESULT_BAD_JOB;
+        for (i = 0; i < count; i++) {
+            if ((keys[i].bits & ~1u) || keys[i].verts_index != verts_done + total
+                || keys[i].num_verts > progress.num_verts - verts_done - total)
+                return SPUBATCH_RESULT_INPUT;
+            if (!insert_key(polys_done + i, &keys[i]))
+                return SPUBATCH_RESULT_CAPACITY;
+            total += keys[i].num_verts;
+        }
+        if (!convert_vertices(keys, total))
+            return SPUBATCH_RESULT_CAPACITY;
+        polys_done += count;
+        verts_done += total;
     }
     return SPUBATCH_RESULT_OK;
 }
 
-static void sort_classes(void)
+static void counting_sort(void)
 {
-    uint32_t i;
-    for (i = 0; i < num_classes; i++)
-        class_order[i] = (uint16_t)i;
-    for (i = 1; i < num_classes; i++) {
-        uint16_t value = class_order[i];
-        uint32_t pos = i;
-        while (pos && class_less(value, class_order[pos - 1u])) {
-            class_order[pos] = class_order[pos - 1u];
-            pos--;
-        }
-        class_order[pos] = value;
+    uint32_t i, prefix = 0;
+    for (i = 0; i < num_classes; i++) {
+        uint16_t id = class_order[i];
+        class_prefix[id] = prefix;
+        class_cursor[id] = prefix;
+        prefix += class_counts[id];
     }
-    {
-        uint32_t prefix = 0;
-        for (i = 0; i < num_classes; i++) {
-            uint16_t id = class_order[i];
-            class_rank[id] = (uint16_t)i;
-            class_prefix[i] = prefix;
-            class_cursor[i] = prefix;
-            prefix += class_counts[id];
-        }
-    }
-}
-
-static int counting_sort(void)
-{
-    uint32_t i;
-    for (i = 0; i < job.num_polys; i++) {
-        uint16_t class_id = polys[i].class_id;
-        uint16_t rank;
-        if (class_id >= num_classes)
-            return 0;
-        rank = class_rank[class_id];
-        if (rank >= num_classes || class_cursor[rank] >= job.num_polys)
-            return 0;
-        sorted_order[class_cursor[rank]++] = i;
-    }
-    return 1;
+    for (i = 0; i < polys_done; i++)
+        sorted_order[class_cursor[polys[i].class_id]++] = i;
 }
 
 static uint32_t align_bytes(uint32_t value, uint32_t alignment)
@@ -290,227 +331,26 @@ static uint32_t align_bytes(uint32_t value, uint32_t alignment)
     return (value + alignment - 1u) & ~(alignment - 1u);
 }
 
-static int preflight(uint32_t *num_records, uint32_t *vert_bytes,
-    uint32_t *index_base, uint32_t *index_bytes)
+static int flush_indices(void)
 {
-    uint64_t verts_total = 0;
-    uint64_t indices_total = 0;
-    uint32_t rank, records = 0;
-
-    for (rank = 0; rank < num_classes; rank++) {
-        uint16_t class_id = class_order[rank];
-        uint32_t pos = class_prefix[rank];
-        uint32_t end = pos + class_counts[class_id];
-        while (pos < end) {
-            uint32_t record_verts = 0, record_indices = 0, record_polys = 0;
-            while (pos < end) {
-                uint32_t poly_index = sorted_order[pos];
-                if (poly_index >= job.num_polys
-                    || polys[poly_index].class_id != class_id)
-                    return 0;
-                uint32_t n = polys[poly_index].num_verts;
-                if (n > job.max_draw_verts)
-                    return 0;
-                if (record_polys && record_verts + n > job.max_draw_verts)
-                    break;
-                record_verts += n;
-                if (n >= 3u)
-                    record_indices += 3u * (n - 2u);
-                record_polys++;
-                pos++;
-            }
-            if (!record_polys)
-                return 0;
-            verts_total += align_bytes(record_verts * 24u, 16u);
-            indices_total += align_bytes(record_indices * 2u, 128u);
-            records++;
-        }
-    }
-    if (verts_total > UINT32_MAX || indices_total > UINT32_MAX
-        || records > job.rec_cap)
-        return 0;
-    *vert_bytes = (uint32_t)verts_total;
-    *index_base = align_bytes(*vert_bytes, 128u);
-    if ((uint64_t)*index_base + indices_total > job.out_cap)
-        return 0;
-    *num_records = records;
-    *index_bytes = (uint32_t)indices_total;
-    return 1;
-}
-
-static int writer_flush(spubatch_writer_t *writer)
-{
-    uint32_t slot = writer->active;
-    uint32_t tag = writer->tag[slot];
-    uint8_t *buffer = writer->buf[slot];
-    uint64_t destination;
-    if (!writer->used)
+    uint32_t bytes = align_bytes(idx_count * 2u, 128u);
+    if (!bytes)
         return 1;
-    if ((writer->used & 15u) || writer->used > writer->buf_size
-        || writer->cursor > writer->capacity
-        || writer->used > writer->capacity - writer->cursor
-        || writer->base_off > job.out_cap
-        || writer->cursor > job.out_cap - writer->base_off
-        || writer->used > job.out_cap - writer->base_off - writer->cursor)
+    if (bytes > job.out_cap - idx_base || idx_cursor > job.out_cap - idx_base - bytes)
         return 0;
-    destination = writer->ea + writer->cursor;
-    if ((destination & 15u) || ((uintptr_t)buffer & 15u))
-        return 0;
-    mfc_put(buffer, destination, writer->used, tag, 0, 0);
-    writer->busy[slot] = 1;
-    writer->cursor += writer->used;
-    writer->used = 0;
-    writer->active ^= 1u;
-    /* The next buffer may still be the source of the put issued two flushes ago. */
-    if (writer->busy[writer->active]) {
-        wait_tag(writer->tag[writer->active]);
-        writer->busy[writer->active] = 0;
-    }
+    mfc_put(idx_window[idx_active], job.out_ea + idx_base + idx_cursor, bytes,
+        idx_active ? TAG_IDX1 : TAG_IDX0, 0, 0);
+    idx_cursor += bytes;
+    idx_count = 0;
+    idx_active ^= 1u;
+    wait_tag(idx_active ? TAG_IDX1 : TAG_IDX0);
     return 1;
 }
 
-static int writer_append(spubatch_writer_t *writer, const void *data, uint32_t bytes)
+static inline int put_index(uint32_t index)
 {
-    const uint8_t *source = (const uint8_t *)data;
-    while (bytes) {
-        uint32_t room = writer->buf_size - writer->used;
-        uint32_t copy = bytes < room ? bytes : room;
-        if (!room) {
-            if (!writer_flush(writer))
-                return 0;
-            continue;
-        }
-        memcpy(writer->buf[writer->active] + writer->used, source, copy);
-        writer->used += copy;
-        source += copy;
-        bytes -= copy;
-    }
-    return 1;
-}
-
-static int writer_finish(spubatch_writer_t *writer, uint32_t alignment)
-{
-    uint32_t pad = (alignment - ((writer->cursor + writer->used) & (alignment - 1u)))
-        & (alignment - 1u);
-    if (pad && !writer_append(writer, zero_pad, pad))
-        return 0;
-    if (writer->used && !writer_flush(writer))
-        return 0;
-    return 1;
-}
-
-static int writer_drain(spubatch_writer_t *writer)
-{
-    if (writer->busy[0]) {
-        wait_tag(writer->tag[0]);
-        writer->busy[0] = 0;
-    }
-    if (writer->busy[1]) {
-        wait_tag(writer->tag[1]);
-        writer->busy[1] = 0;
-    }
-    return 1;
-}
-
-static void writer_init(spubatch_writer_t *writer, uint64_t ea, uint32_t capacity,
-    uint32_t base_off, int index_stream)
-{
-    memset(writer, 0, sizeof(*writer));
-    writer->ea = ea;
-    writer->capacity = capacity;
-    writer->base_off = base_off;
-    if (index_stream) {
-        writer->buf[0] = idx_window[0];
-        writer->buf[1] = idx_window[1];
-        writer->tag[0] = TAG_IDX0;
-        writer->tag[1] = TAG_IDX1;
-        writer->buf_size = SPUBATCH_IDX_DMA_BYTES;
-    } else {
-        writer->buf[0] = out_window[0];
-        writer->buf[1] = out_window[1];
-        writer->tag[0] = TAG_OUT0;
-        writer->tag[1] = TAG_OUT1;
-        writer->buf_size = SPUBATCH_DMA_BYTES;
-    }
-}
-
-static int stream_polygon(uint32_t poly_index, uint32_t class_id, uint32_t record_base,
-    uint32_t color, spubatch_writer_t *vertex_writer, spubatch_writer_t *index_writer)
-{
-    const spubatch_poly_t *poly;
-    const spubatch_key_t *key;
-    uint32_t total;
-    uint32_t first = 0, buffer_id = 0;
-    uint32_t local_base = record_base;
-    uint32_t index_count = 0;
-    uint32_t verts_ea_off, chunk;
-    int flip;
-
-    if (poly_index >= job.num_polys || class_id >= num_classes)
-        return 0;
-    poly = &polys[poly_index];
-    key = &classes[class_id];
-    total = poly->num_verts;
-    verts_ea_off = poly->verts_index;
-    chunk = total < SPUBATCH_VERTS_PER_CHUNK ? total : SPUBATCH_VERTS_PER_CHUNK;
-    flip = (key->bits & 1u) != 0;
-    if (poly->class_id != class_id
-        || verts_ea_off > job.num_verts || total > job.num_verts - verts_ea_off)
-        return 0;
-    if (chunk && !fetch_start(vert_window[buffer_id],
-            job.verts_ea + (uint64_t)verts_ea_off * 20u, chunk * 20u,
-            buffer_id ? TAG_VERT1 : TAG_VERT0))
-        return 0;
-    while (first < total) {
-        uint32_t tag = buffer_id ? TAG_VERT1 : TAG_VERT0;
-        uint32_t next = first + chunk;
-        if (next < total) {
-            uint32_t next_chunk = total - next;
-            uint32_t next_id = buffer_id ^ 1u;
-            uint32_t next_tag = next_id ? TAG_VERT1 : TAG_VERT0;
-            if (next_chunk > SPUBATCH_VERTS_PER_CHUNK)
-                next_chunk = SPUBATCH_VERTS_PER_CHUNK;
-            if (!fetch_start(vert_window[next_id],
-                    job.verts_ea + (uint64_t)(verts_ea_off + next) * 20u,
-                    next_chunk * 20u, next_tag))
-                return 0;
-        }
-        wait_tag(tag);
-        {
-            uint32_t i;
-            const uint8_t *source = vert_window[buffer_id]
-                + (((uint32_t)(job.verts_ea + (uint64_t)(verts_ea_off + first) * 20u)) & 15u);
-            for (i = 0; i < chunk; i++) {
-                const float *v = (const float *)(source + i * 20u);
-                spubatch_vertex24_t out;
-                out.x = v[0];
-                out.y = v[1];
-                out.z = v[2];
-                out.u0 = v[3];
-                out.v0 = flip ? 1.0f - v[4] : v[4];
-                out.color = color;
-                if (!writer_append(vertex_writer, &out, sizeof(out)))
-                    return 0;
-                if (first + i >= 2u) {
-                    uint16_t indices[3];
-                    indices[0] = (uint16_t)local_base;
-                    indices[1] = (uint16_t)(local_base + first + i - 1u);
-                    indices[2] = (uint16_t)(local_base + first + i);
-                    if (!writer_append(index_writer, indices, sizeof(indices)))
-                        return 0;
-                    index_count += 3u;
-                }
-            }
-        }
-        first += chunk;
-        if (first < total) {
-            buffer_id ^= 1u;
-            chunk = total - first;
-            if (chunk > SPUBATCH_VERTS_PER_CHUNK)
-                chunk = SPUBATCH_VERTS_PER_CHUNK;
-        }
-    }
-    return index_count == (total >= 3u ? 3u * (total - 2u) : 0u);
+    idx_window[idx_active][idx_count++] = (uint16_t)index;
+    return idx_count < SPUBATCH_IDX_DMA_BYTES / 2u || flush_indices();
 }
 
 static int flush_records(void)
@@ -531,100 +371,59 @@ static int flush_records(void)
     return 1;
 }
 
-static int emit_records(uint32_t expected_records, uint32_t vert_bytes,
-    uint32_t index_base, uint32_t index_bytes)
+static uint32_t emit_records(void)
 {
-    uint32_t rank, order_pos = 0, record_number = 0;
-    uint32_t vert_off = 0, index_off = 0;
-    uint32_t previous_class = UINT32_MAX, previous_color = job.initial_color;
-    const spubatch_key_t *previous_key = NULL;
+    uint32_t rank;
 
-    record_window_count = 0;
-    records_written = 0;
     for (rank = 0; rank < num_classes; rank++) {
-        uint16_t class_id = class_order[rank];
-        const spubatch_key_t *key = &classes[class_id];
-        uint32_t pos = class_prefix[rank];
+        uint32_t class_id = class_order[rank];
+        uint32_t pos = class_prefix[class_id];
         uint32_t end = pos + class_counts[class_id];
         while (pos < end) {
-            spubatch_record_t record;
-            uint32_t start = pos, vertices = 0, indices = 0, count = 0;
-            uint32_t vb_size, ib_size, i, base_vertex = 0;
-            uint32_t color = previous_color;
+            spubatch_record_t *record = &record_window[record_window_count];
+            /* 24-byte vertices: an even first vertex keeps the attribute offset 16-byte aligned. */
+            uint32_t base = polys[sorted_order[pos]].verts_index & ~1u;
+            uint32_t start = pos, last = base, indices = 0;
+            uint32_t ib_off = idx_base + idx_cursor;
             while (pos < end) {
-                uint32_t poly_index = sorted_order[pos];
-                uint32_t n = polys[poly_index].num_verts;
-                if (count && vertices + n > job.max_draw_verts)
+                const spubatch_poly_t *poly = &polys[sorted_order[pos]];
+                uint32_t first = poly->verts_index - base;
+                uint32_t n = poly->num_verts, i;
+                if (first + n > job.max_draw_verts)
                     break;
-                vertices += n;
-                if (n >= 3u)
+                for (i = 2; i < n; i++) {
+                    if (!put_index(first) || !put_index(first + i - 1u) || !put_index(first + i))
+                        return SPUBATCH_RESULT_CAPACITY;
+                }
+                if (n > 2u)
                     indices += 3u * (n - 2u);
-                count++;
+                last = poly->verts_index + n;
                 pos++;
             }
-            if (record_number == 0) {
-                color = (key->flags & job.flag_modulated) ? key->poly : job.initial_color;
-            } else if (previous_class != class_id
-                && (key->flags & job.flag_modulated) && previous_key
-                && (key->poly != previous_key->poly || key->tint != previous_key->tint
-                    || key->fade != previous_key->fade || key->light != previous_key->light
-                    || key->fade_start != previous_key->fade_start
-                    || key->fade_end != previous_key->fade_end)) {
-                color = key->poly;
-            }
-            vb_size = align_bytes(vertices * 24u, 16u);
-            ib_size = align_bytes(indices * 2u, 128u);
-            vert_off = align_bytes(vert_off, 16u);
-            index_off = align_bytes(index_off, 128u);
-            record.first = order_pos;
-            record.count = count;
-            record.vb_off = vert_off;
-            record.ib_off = index_base + index_off;
-            record.index_count = indices;
-            record.vert_count = vertices;
-            record.color = color;
-            record.pad = 0;
-
-            {
-                spubatch_writer_t vertex_writer, index_writer;
-                writer_init(&vertex_writer, job.out_ea + record.vb_off, vb_size, record.vb_off, 0);
-                writer_init(&index_writer, job.out_ea + record.ib_off, ib_size, record.ib_off, 1);
-                for (i = start; i < pos; i++) {
-                    uint32_t poly_index = sorted_order[i];
-                    if (!stream_polygon(poly_index, class_id, base_vertex,
-                            color, &vertex_writer, &index_writer))
-                        return 0;
-                    base_vertex += polys[poly_index].num_verts;
-                }
-                if (!writer_finish(&vertex_writer, 16u)
-                    || !writer_finish(&index_writer, 128u)
-                    || !writer_drain(&vertex_writer)
-                    || !writer_drain(&index_writer))
-                    return 0;
-            }
-
-            record_window[record_window_count++] = record;
-            if (record_window_count == SPUBATCH_RECORD_CHUNK && !flush_records())
-                return 0;
-
-            order_pos += count;
-            vert_off += vb_size;
-            index_off += ib_size;
-            previous_color = color;
-            previous_class = class_id;
-            previous_key = key;
-            record_number++;
+            if (pos == start)
+                return SPUBATCH_RESULT_INPUT;
+            while (idx_count & 63u)
+                idx_window[idx_active][idx_count++] = 0;
+            if (!flush_indices())
+                return SPUBATCH_RESULT_CAPACITY;
+            record->first = start;
+            record->count = pos - start;
+            record->vb_off = base * 24u;
+            record->ib_off = ib_off;
+            record->index_count = indices;
+            record->vert_count = last - base;
+            record->color = class_color[class_id];
+            record->pad = 0;
+            if (++record_window_count == SPUBATCH_RECORD_CHUNK && !flush_records())
+                return SPUBATCH_RESULT_BAD_JOB;
         }
     }
-    if (!flush_records() || record_number != expected_records
-        || vert_off != vert_bytes || index_off != index_bytes)
-        return 0;
-    return 1;
+    return flush_records() ? SPUBATCH_RESULT_OK : SPUBATCH_RESULT_BAD_JOB;
 }
 
 static int write_order(void)
 {
-    uint32_t bytes = job.num_polys * sizeof(uint32_t);
+    uint32_t bytes = polys_done * sizeof(uint32_t);
     return dma_put_order((const uint8_t *)sorted_order, job.order_ea, bytes);
 }
 
@@ -641,35 +440,54 @@ static void put_status(uint32_t seq)
 
 static uint32_t run_job(uint32_t seq)
 {
-    uint32_t records = 0, vert_bytes = 0, index_base = 0, index_bytes = 0;
-    uint32_t result;
+    uint32_t result, vert_bytes;
 
     memset(&status, 0, sizeof(status));
-    status.out_io_off = job.out_io_off;
     if (job.seq != seq || !job.keys_ea || !job.verts_ea || !job.out_ea
-        || !job.rec_ea || !job.order_ea || !job.status_ea
+        || !job.rec_ea || !job.order_ea || !job.progress_ea
         || (job.keys_ea & 127u) || (job.out_ea & 127u)
         || (job.rec_ea & 127u) || (job.order_ea & 127u)
-        || (job.status_ea & 127u) || !job.out_cap || !job.max_draw_verts
-        || job.max_draw_verts > 65535u || job.num_polys > SPUBATCH_MAX_POLYS
-        || !job.rec_cap || job.num_polys > job.rec_cap)
+        || (job.progress_ea & 15u) || !job.out_cap || !job.rec_cap
+        || !job.max_draw_verts || job.max_draw_verts > 65535u)
         return SPUBATCH_RESULT_BAD_JOB;
-    result = load_keys();
-    if (result != SPUBATCH_RESULT_OK)
-        return result;
-    sort_classes();
-    if (!counting_sort())
-        return SPUBATCH_RESULT_INPUT;
-    if (!preflight(&records, &vert_bytes, &index_base, &index_bytes))
+    num_classes = polys_done = verts_done = 0;
+    out_active = out_count = out_cursor = 0;
+    idx_active = idx_count = idx_cursor = 0;
+    record_window_count = records_written = 0;
+    memset(hash_table, 0, sizeof(hash_table));
+
+    for (;;) {
+        uint32_t before = polys_done, start;
+        if (!dma_get((uint8_t *)&progress, job.progress_ea, sizeof(progress), TAG_JOB)
+            || progress.seq != seq)
+            return SPUBATCH_RESULT_BAD_JOB;
+        if (progress.state == SPUBATCH_STATE_CANCEL)
+            return SPUBATCH_RESULT_CANCELLED;
+        if (progress.num_polys > SPUBATCH_MAX_POLYS || progress.num_polys > job.rec_cap)
+            return SPUBATCH_RESULT_CAPACITY;
+        result = load_polys();
+        if (result != SPUBATCH_RESULT_OK)
+            return result;
+        if (progress.state == SPUBATCH_STATE_FINAL)
+            break;
+        start = spu_read_decrementer();
+        while (polys_done == before && start - spu_read_decrementer() < SPUBATCH_POLL_TICKS)
+            ;
+    }
+    if (!flush_vertices(align_bytes(out_count * 24u, 16u)))
         return SPUBATCH_RESULT_CAPACITY;
+    vert_bytes = align_bytes(verts_done * 24u, 16u);
+    idx_base = align_bytes(vert_bytes, 128u);
+    if (idx_base > job.out_cap)
+        return SPUBATCH_RESULT_CAPACITY;
+    counting_sort();
     if (!write_order())
         return SPUBATCH_RESULT_BAD_JOB;
-    status.num_records = records;
+    result = emit_records();
+    status.num_records = records_written;
     status.vert_bytes_used = vert_bytes;
-    status.index_bytes_used = index_bytes;
-    if (!emit_records(records, vert_bytes, index_base, index_bytes))
-        return SPUBATCH_RESULT_BAD_JOB;
-    return SPUBATCH_RESULT_OK;
+    status.index_bytes_used = idx_cursor;
+    return result;
 }
 
 int main(uint64_t job_ea_arg, uint64_t arg1, uint64_t arg2, uint64_t arg3)
@@ -678,7 +496,7 @@ int main(uint64_t job_ea_arg, uint64_t arg1, uint64_t arg2, uint64_t arg3)
     (void)arg1;
     (void)arg2;
     (void)arg3;
-    memset(zero_pad, 0, sizeof(zero_pad));
+    spu_write_decrementer(0xffffffffu);
 
     for (;;) {
         uint32_t seq = spu_read_in_mbox();

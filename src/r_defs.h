@@ -341,6 +341,10 @@ typedef struct sector_s
 #ifdef _PS3
 	UINT64 ps3lightsig; // hash of what lightlist was made from (HWR_Subsector); 0: none
 	UINT32 ps3lightview; // the view ps3lightsig was last checked in
+	UINT32 ps3listcount; // times lightlist was made
+	UINT64 ps3sig; // hash of what the walls on its lines are drawn from; 0: do not keep them
+	UINT32 ps3sigview; // the view ps3sig was made in
+	UINT32 ps3sigchanged; // the view ps3sig last came out different in
 	UINT32 ps3precipstamp; // precipfloorstamp of the last floor move; 0: none
 #endif
 
@@ -432,6 +436,9 @@ typedef struct line_s
 	void *splats; // wallsplat_t list
 #endif
 	INT32 firsttag, nexttag; // improves searches for tags.
+#ifdef _PS3
+	INT32 firstspecial, nextspecial; // tag chain of only the lines with a special; nextspecial is -2 for other lines
+#endif
 	polyobj_t *polyobj; // Belongs to a polyobject?
 
 	char *text; // a concatination of all front and back texture names, for linedef specials that require a string.

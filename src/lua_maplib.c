@@ -794,6 +794,9 @@ static int side_set(lua_State *L)
 		side->repeatcnt = luaL_checkinteger(L, 3);
 		break;
 	}
+#ifdef _PS3
+	PS3_SideChanged(side);
+#endif
 	return 0;
 }
 
@@ -1290,6 +1293,9 @@ static int slope_set(lua_State *L)
 	if (hook_cmd_running)
 		return luaL_error(L, "Do not alter pslope_t in BuildCMD code!");
 
+#ifdef _PS3
+	PS3_AllChanged(); // the hashes do not look into a fixed slope
+#endif
 	switch(field) // todo: reorganize this shit
 	{
 	case slope_valid: // valid

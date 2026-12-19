@@ -37,7 +37,8 @@ void ps3gl_DrawFans(const float *xyzst, uint32_t stride_bytes,
                     const uint32_t *fan_first, const uint32_t *fan_count,
                     uint32_t num_fans, uint32_t total_verts);
 int ps3gl_DrawPrebuilt24(uint32_t vb_io_off, uint32_t ib_io_off, uint32_t index_count);
-int ps3gl_cring_alloc(uint32_t bytes, uint64_t *out_ea, uint32_t *out_io_off);
+int ps3gl_cring_open(uint64_t *out_ea, uint32_t *out_io_off, uint32_t *out_cap);
+void ps3gl_cring_commit(uint32_t bytes);
 uint32_t ps3gl_BatchInitialColor(void);
 uint32_t ps3gl_BatchTextureFlip(GLuint name);
 extern uint32_t ps3gl_flip_gen;
@@ -1914,6 +1915,30 @@ static void PS3_ChargeBatchArrays(void)
 static boolean ps3KeyOnly = false;
 static int ps3KeyOnlyCount = 0;
 
+// Polygons between two updates of the SPU, which converts them while the BSP walk goes on.
+#define PS3_FEEDPOLYS 64
+static boolean ps3Feed = false;
+static uint32_t ps3FeedOutOff, ps3FeedOutCap;
+
+static boolean PS3_StartFeed(void)
+{
+	uint64_t out_ea;
+
+	return ps3gl_cring_open(&out_ea, &ps3FeedOutOff, &ps3FeedOutCap)
+		&& PS3_SPUBatch_Begin((uint64_t)(uintptr_t)unsortedVertexArray, out_ea, ps3FeedOutCap,
+			ps3FeedOutOff, ps3gl_BatchInitialColor(), PF_Modulated);
+}
+
+static void PS3_FeedBatch(void)
+{
+	ps3Feed = PS3_SPUBatch_Available((uint32_t)polygonArraySize)
+		&& (PS3_SPUBatch_Streaming() || PS3_StartFeed());
+	if (ps3Feed)
+		PS3_SPUBatch_Feed((uint32_t)polygonArraySize, (uint32_t)unsortedVertexArraySize);
+	else
+		PS3_SPUBatch_Cancel();
+}
+
 static void PS3_PolyFromKey(const spubatch_key_t *key, PolygonArrayEntry *e)
 {
 	memset(&e->surf, 0, sizeof e->surf);
@@ -1980,9 +2005,11 @@ EXPORT void HWRAPI(StartBatching) (void)
 #endif
 	}
 #ifdef _PS3
+	PS3_SPUBatch_Cancel();
 	PS3_SPUBatch_Reserve((uint32_t)polygonArrayAllocSize);
 	ps3KeyOnly = cv_ps3spubatch.value && gl_allowshaders && PS3_SPUBatch_Available(1);
 	ps3KeyOnlyCount = 0;
+	ps3Feed = ps3KeyOnly;
 #endif
 	// drawing functions will now collect the drawing data instead of passing it to opengl
 	gl_batching = true;
@@ -2056,9 +2083,7 @@ static int comparePolygonsNoShaders(const void *p1, const void *p2)
 static boolean PS3_RenderBatchesSPU(int *sNumVerts, int *sNumCalls, int *sNumShaders,
 	int *sNumTextures, int *sNumPolyFlags, int *sNumColors)
 {
-	uint64_t output_bound;
-	uint64_t out_ea;
-	uint32_t out_io_off;
+	uint32_t output_bound, out_io_off;
 	const spubatch_status_t *status;
 	const spubatch_record_t *records;
 	const uint32_t *order;
@@ -2073,10 +2098,6 @@ static boolean PS3_RenderBatchesSPU(int *sNumVerts, int *sNumCalls, int *sNumSha
 
 	if (!PS3_SPUBatch_Available((uint32_t)polygonArraySize)
 		|| unsortedVertexArraySize < 0)
-		return false;
-	output_bound = (uint64_t)(uint32_t)unsortedVertexArraySize * 30u
-		+ (uint64_t)(uint32_t)polygonArraySize * 144u + 256u;
-	if (output_bound > UINT32_MAX || output_bound > 2u * 1024u * 1024u)
 		return false;
 	if (ps3FanAlloc < (uint32_t)polygonArraySize)
 	{
@@ -2095,13 +2116,9 @@ static boolean PS3_RenderBatchesSPU(int *sNumVerts, int *sNumCalls, int *sNumSha
 		ps3FanAlloc = polygonArraySize;
 		PS3_ChargeBatchArrays();
 	}
-	if (!ps3gl_cring_alloc((uint32_t)output_bound, &out_ea, &out_io_off))
-		return false;
-
 	PS3_Perf_Begin(PS3_PERF_SPUWAIT);
-	ok = PS3_SPUBatch_Run((uint32_t)polygonArraySize,
-		(uint32_t)unsortedVertexArraySize, (uint64_t)(uintptr_t)unsortedVertexArray,
-		out_ea, (uint32_t)output_bound, out_io_off, ps3gl_BatchInitialColor(), 0x1000u);
+	ok = (PS3_SPUBatch_Streaming() || PS3_StartFeed())
+		&& PS3_SPUBatch_Finish((uint32_t)polygonArraySize, (uint32_t)unsortedVertexArraySize);
 	PS3_Perf_End(PS3_PERF_SPUWAIT);
 	if (!ok)
 		return false;
@@ -2110,6 +2127,8 @@ static boolean PS3_RenderBatchesSPU(int *sNumVerts, int *sNumCalls, int *sNumSha
 	records = PS3_SPUBatch_Records();
 	order = PS3_SPUBatch_Order();
 	record_count = status->num_records;
+	output_bound = ps3FeedOutCap;
+	out_io_off = ps3FeedOutOff;
 	index_base = (status->vert_bytes_used + 127u) & ~127u;
 	if (!records || !order || record_count > (uint32_t)polygonArraySize
 		|| status->out_io_off != out_io_off || index_base > output_bound
@@ -2139,6 +2158,7 @@ static boolean PS3_RenderBatchesSPU(int *sNumVerts, int *sNumCalls, int *sNumSha
 	}
 	if (expected_first != (uint32_t)polygonArraySize)
 		return false;
+	ps3gl_cring_commit(index_base + status->index_bytes_used);
 
 	for (r = 0; r < record_count; r++)
 	{
@@ -2340,6 +2360,7 @@ EXPORT void HWRAPI(RenderBatches) (int *sNumPolys, int *sNumVerts, int *sNumCall
 	{
 #ifdef _PS3
 		ps3KeyOnlyCount = 0;
+		PS3_SPUBatch_Cancel();
 #endif
 		*sNumPolys = *sNumCalls = *sNumShaders = *sNumTextures = *sNumPolyFlags = *sNumColors = 0;
 		return;// nothing to draw
@@ -2357,6 +2378,7 @@ EXPORT void HWRAPI(RenderBatches) (int *sNumPolys, int *sNumVerts, int *sNumCall
 			return;
 		PS3_Perf_Count(PS3_PERF_CNT_SPU_FALLBACKS, 1);
 	}
+	PS3_SPUBatch_Cancel();
 	PS3_RestoreKeyOnlyPolys();
 #endif
 	// init polygonIndexArray
@@ -2758,6 +2780,9 @@ EXPORT void HWRAPI(DrawPolygon) (FSurfaceInfo *pSurf, FOutVector *pOutVerts, FUI
 		{
 			FOutVector* new_array;
 			// need more space for vertices in unsortedVertexArray
+#ifdef _PS3
+			PS3_SPUBatch_Cancel(); // the SPU reads the old array; the next feed starts over
+#endif
 			unsortedVertexArrayAllocSize *= 2;
 			new_array = malloc(unsortedVertexArrayAllocSize * sizeof(FOutVector));
 			memcpy(new_array, unsortedVertexArray, unsortedVertexArraySize * sizeof(FOutVector));
@@ -2812,6 +2837,10 @@ EXPORT void HWRAPI(DrawPolygon) (FSurfaceInfo *pSurf, FOutVector *pOutVerts, FUI
 
 		memcpy(&unsortedVertexArray[unsortedVertexArraySize], pOutVerts, iNumPts * sizeof(FOutVector));
 		unsortedVertexArraySize += iNumPts;
+#ifdef _PS3
+		if (ps3Feed && polygonArraySize % PS3_FEEDPOLYS == 0)
+			PS3_FeedBatch();
+#endif
 	}
 	else
 	{

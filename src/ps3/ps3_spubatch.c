@@ -26,6 +26,7 @@ extern const uint8_t spu_batch_elf[];
 typedef struct {
     spubatch_job_t *job;
     spubatch_status_t *status;
+    volatile spubatch_progress_t *progress;
     spubatch_key_t *keys;
     spubatch_record_t *records;
     uint32_t *order;
@@ -37,6 +38,7 @@ typedef struct {
     uint8_t started;
     uint8_t enabled;
     uint8_t warned;
+    uint8_t streaming;
     uint32_t sequence;
 } ps3_spubatch_state_t;
 
@@ -64,6 +66,7 @@ static void PS3_SPUBatchJoin(void)
 static void PS3_SPUBatchDisable(void)
 {
     batch.enabled = 0;
+    batch.streaming = 0;
     if (batch.group_created && batch.started) {
         sysSpuThreadGroupTerminate(batch.group, 0);
         PS3_SPUBatchJoin();
@@ -73,7 +76,10 @@ static void PS3_SPUBatchDisable(void)
 
 void PS3_SPUBatch_Shutdown(void)
 {
-    uint8_t warned = batch.warned;
+    uint8_t warned;
+
+    PS3_SPUBatch_Cancel();
+    warned = batch.warned;
     if (batch.group_created && batch.started) {
         uint64_t start, limit;
         uint64_t frequency = sysGetTimebaseFrequency();
@@ -98,6 +104,7 @@ void PS3_SPUBatch_Shutdown(void)
     free(batch.order);
     free(batch.job);
     free(batch.status);
+    free((void *)batch.progress);
     if (batch.charged)
         ps3_mem_charge_external(-(int64_t)batch.charged);
     memset(&batch, 0, sizeof(batch));
@@ -116,12 +123,13 @@ int PS3_SPUBatch_Init(void)
     PS3_SPUBatch_Shutdown();
     batch.job = memalign(128, sizeof(*batch.job));
     batch.status = memalign(128, sizeof(*batch.status));
-    if (!batch.job || !batch.status)
+    batch.progress = memalign(128, 128);
+    if (!batch.job || !batch.status || !batch.progress)
         goto failed;
     memset(batch.job, 0, sizeof(*batch.job));
     memset(batch.status, 0, sizeof(*batch.status));
     batch.job->status_ea = (uint64_t)(uintptr_t)batch.status;
-    batch.charged = sizeof(*batch.job) + sizeof(*batch.status);
+    batch.charged = sizeof(*batch.job) + sizeof(*batch.status) + 128;
     ps3_mem_charge_external((int64_t)batch.charged);
 
     sysSpuInitialize(PS3_SPUBATCH_SPU_COUNT, 0);
@@ -186,6 +194,7 @@ int PS3_SPUBatch_Reserve(uint32_t capacity)
     old_total = (size_t)batch.key_capacity
         * (sizeof(*keys) + sizeof(*records) + sizeof(*order));
 
+    PS3_SPUBatch_Cancel();
     keys = memalign(128, key_bytes);
     records = memalign(128, record_bytes);
     order = memalign(128, order_bytes);
@@ -220,51 +229,28 @@ spubatch_key_t *PS3_SPUBatch_Key(uint32_t index)
     return batch.keys && index < batch.key_capacity ? &batch.keys[index] : NULL;
 }
 
-int PS3_SPUBatch_Run(uint32_t num_polys, uint32_t num_verts, uint64_t verts_ea,
-    uint64_t out_ea, uint32_t out_cap, uint32_t out_io_off,
-    uint32_t initial_color, uint32_t flag_modulated)
+static void PS3_SPUBatchPublish(uint32_t num_polys, uint32_t num_verts, uint32_t state)
 {
-    uint32_t seq;
-    uint64_t start, limit, spin, frequency;
+    /* The SPU may read the keys and vertices as soon as it sees the counts. */
+    PS3_SPUBATCH_LWSYNC();
+    batch.progress->num_verts = num_verts;
+    PS3_SPUBATCH_LWSYNC();
+    batch.progress->num_polys = num_polys;
+    PS3_SPUBATCH_LWSYNC();
+    batch.progress->state = state;
+}
+
+static int PS3_SPUBatchWait(void)
+{
+    uint64_t frequency = sysGetTimebaseFrequency();
+    uint64_t limit = frequency ? frequency / PS3_SPUBATCH_TIMEOUT_DIV : 4000000ULL;
+    uint64_t spin = frequency ? frequency / PS3_SPUBATCH_SPIN_DIV : 160000ULL;
+    uint64_t start = __builtin_ppc_get_timebase();
     uint32_t polls = 0;
-    s32 result;
 
-    if (!PS3_SPUBatch_Available(num_polys) || !out_ea || !out_cap)
-        return 0;
-    seq = ++batch.sequence;
-    if (!seq)
-        seq = ++batch.sequence;
-    memset(batch.job, 0, sizeof(*batch.job));
-    batch.job->keys_ea = (uint64_t)(uintptr_t)batch.keys;
-    batch.job->num_polys = num_polys;
-    batch.job->verts_ea = verts_ea;
-    batch.job->num_verts = num_verts;
-    batch.job->out_ea = out_ea;
-    batch.job->out_cap = out_cap;
-    batch.job->out_io_off = out_io_off;
-    batch.job->rec_ea = (uint64_t)(uintptr_t)batch.records;
-    batch.job->rec_cap = num_polys;
-    batch.job->initial_color = initial_color;
-    batch.job->order_ea = (uint64_t)(uintptr_t)batch.order;
-    batch.job->status_ea = (uint64_t)(uintptr_t)batch.status;
-    batch.job->flag_modulated = flag_modulated;
-    batch.job->max_draw_verts = 65535u;
-    batch.job->seq = seq;
-    memset(batch.status, 0, sizeof(*batch.status));
-    /* The SPU reads keys and vertices by DMA: every store must be performed before the kick. */
-    PS3_SPUBATCH_SYNC();
-    result = sysSpuThreadWriteMb(batch.thread, seq);
-    if (result != 0) {
-        PS3_SPUBatchDisable();
-        return 0;
-    }
-
-    frequency = sysGetTimebaseFrequency();
-    limit = frequency ? frequency / PS3_SPUBATCH_TIMEOUT_DIV : 4000000ULL;
-    spin = frequency ? frequency / PS3_SPUBATCH_SPIN_DIV : 160000ULL;
-    start = __builtin_ppc_get_timebase();
-    /* Jobs take well under a millisecond; usleep granularity would add more than the job itself. */
-    while (((volatile spubatch_status_t *)batch.status)->done_seq != seq) {
+    batch.streaming = 0;
+    /* Little is left to do by now; a usleep would cost more than the rest of the job. */
+    while (((volatile spubatch_status_t *)batch.status)->done_seq != batch.sequence) {
         uint64_t elapsed = __builtin_ppc_get_timebase() - start;
         if (elapsed >= limit || polls >= 200000u)
             break;
@@ -273,12 +259,79 @@ int PS3_SPUBatch_Run(uint32_t num_polys, uint32_t num_verts, uint64_t verts_ea,
             polls++;
         }
     }
-    if (((volatile spubatch_status_t *)batch.status)->done_seq != seq) {
+    if (((volatile spubatch_status_t *)batch.status)->done_seq != batch.sequence) {
         PS3_SPUBatchDisable();
         return 0;
     }
     PS3_SPUBATCH_LWSYNC();
-    return batch.status->result == SPUBATCH_RESULT_OK;
+    return 1;
+}
+
+/* Starts a job with no polygons. Feed adds them while the PPE still collects, Finish ends the job. */
+int PS3_SPUBatch_Begin(uint64_t verts_ea, uint64_t out_ea, uint32_t out_cap,
+    uint32_t out_io_off, uint32_t initial_color, uint32_t flag_modulated)
+{
+    PS3_SPUBatch_Cancel();
+    if (!PS3_SPUBatch_Available(1) || !verts_ea || !out_ea || !out_cap)
+        return 0;
+    if (!++batch.sequence)
+        ++batch.sequence;
+    memset(batch.job, 0, sizeof(*batch.job));
+    batch.job->keys_ea = (uint64_t)(uintptr_t)batch.keys;
+    batch.job->verts_ea = verts_ea;
+    batch.job->out_ea = out_ea;
+    batch.job->rec_ea = (uint64_t)(uintptr_t)batch.records;
+    batch.job->order_ea = (uint64_t)(uintptr_t)batch.order;
+    batch.job->status_ea = (uint64_t)(uintptr_t)batch.status;
+    batch.job->progress_ea = (uint64_t)(uintptr_t)batch.progress;
+    batch.job->out_cap = out_cap;
+    batch.job->out_io_off = out_io_off;
+    batch.job->rec_cap = batch.key_capacity;
+    batch.job->initial_color = initial_color;
+    batch.job->flag_modulated = flag_modulated;
+    batch.job->max_draw_verts = 65535u;
+    batch.job->seq = batch.sequence;
+    memset(batch.status, 0, sizeof(*batch.status));
+    batch.progress->seq = batch.sequence;
+    batch.progress->num_verts = 0;
+    batch.progress->num_polys = 0;
+    batch.progress->state = SPUBATCH_STATE_OPEN;
+    /* The SPU reads the job by DMA: every store must be performed before the kick. */
+    PS3_SPUBATCH_SYNC();
+    if (sysSpuThreadWriteMb(batch.thread, batch.sequence) != 0) {
+        PS3_SPUBatchDisable();
+        return 0;
+    }
+    batch.streaming = 1;
+    return 1;
+}
+
+void PS3_SPUBatch_Feed(uint32_t num_polys, uint32_t num_verts)
+{
+    if (batch.streaming)
+        PS3_SPUBatchPublish(num_polys, num_verts, SPUBATCH_STATE_OPEN);
+}
+
+int PS3_SPUBatch_Finish(uint32_t num_polys, uint32_t num_verts)
+{
+    if (!batch.streaming)
+        return 0;
+    PS3_SPUBatchPublish(num_polys, num_verts, SPUBATCH_STATE_FINAL);
+    return PS3_SPUBatchWait() && batch.status->result == SPUBATCH_RESULT_OK;
+}
+
+/* After this the SPU no longer reads the keys or vertices, nor writes the output. */
+void PS3_SPUBatch_Cancel(void)
+{
+    if (!batch.streaming)
+        return;
+    batch.progress->state = SPUBATCH_STATE_CANCEL;
+    PS3_SPUBatchWait();
+}
+
+int PS3_SPUBatch_Streaming(void)
+{
+    return batch.streaming;
 }
 
 const spubatch_status_t *PS3_SPUBatch_Status(void)

@@ -27,6 +27,9 @@ extern mobj_t *skyboxmo[2];
 
 // at game start
 void P_InitPicAnims(void);
+#ifdef _PS3
+boolean PS3_TextureAnimated(INT32 tex); // true also for a number out of range
+#endif
 
 // at map load (sectors)
 void P_SetupLevelFlatAnims(void);

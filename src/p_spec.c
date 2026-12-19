@@ -241,6 +241,33 @@ void P_ParseAnimationDefintion(SINT8 istexture);
   * \sa P_FindAnimatedFlat, P_SetupLevelFlatAnims
   * \author Steven McGranahan (original), Shadow Hog (had to rewrite it to handle multiple WADs), JTE (had to rewrite it to handle multiple WADs _correctly_)
   */
+#ifdef _PS3
+static UINT8 *texanimated = NULL; // per texture: a frame of an animation?
+static INT32 numtexanimated = 0;
+
+static void PS3_MarkAnimatedTextures(void)
+{
+	const anim_t *a;
+	INT32 i;
+
+	texanimated = Z_Realloc(texanimated, numtextures + 1, PU_STATIC, NULL);
+	numtexanimated = numtextures;
+	memset(texanimated, 0, numtextures + 1);
+	for (a = anims; a < lastanim; a++)
+		if (a->istexture)
+			for (i = a->basepic; i < a->basepic + a->numpics; i++)
+				if (i >= 0 && i < numtextures)
+					texanimated[i] = 1;
+}
+
+boolean PS3_TextureAnimated(INT32 tex)
+{
+	if (tex < 0 || tex >= numtexanimated)
+		return true;
+	return texanimated[tex];
+}
+#endif
+
 void P_InitPicAnims(void)
 {
 	// Init animation
@@ -357,6 +384,9 @@ void P_InitPicAnims(void)
 	if (animdefs != harddefs)
 		Z_Free(animdefs);
 	animdefs = NULL;
+#ifdef _PS3
+	PS3_MarkAnimatedTextures();
+#endif
 }
 
 void P_ParseANIMDEFSLump(INT32 wadNum, UINT16 lumpnum)
@@ -1232,6 +1262,18 @@ INT32 P_FindSpecialLineFromTag(INT16 special, INT16 tag, INT32 start)
 
 		return start;
 	}
+#ifdef _PS3
+	// Most lines have tag 0 and no special. A respawn searched them 70 times in one tic (60 ms on MAP47).
+	// After level setup a special can only be cleared, so this chain never misses a line.
+	else if (special && (start < 0 || lines[start].nextspecial != -2))
+	{
+		start = start >= 0 ? lines[start].nextspecial :
+			lines[(unsigned)tag % numlines].firstspecial;
+		while (start >= 0 && (lines[start].tag != tag || lines[start].special != special))
+			start = lines[start].nextspecial;
+		return start;
+	}
+#endif
 	else
 	{
 		start = start >= 0 ? lines[start].nexttag :
@@ -1536,6 +1578,13 @@ static inline void P_InitTagLists(void)
 		size_t j = (unsigned)lines[i].tag % numlines;
 		lines[i].nexttag = lines[j].firsttag;
 		lines[j].firsttag = (INT32)i;
+#ifdef _PS3
+		if (lines[i].special)
+		{
+			lines[i].nextspecial = lines[j].firstspecial;
+			lines[j].firstspecial = (INT32)i;
+		}
+#endif
 	}
 }
 
@@ -1947,6 +1996,9 @@ boolean P_RunTriggerLinedef(line_t *triggerline, mobj_t *actor, sector_t *caller
 	 || specialtype == 328 // Encore Load
 	 || specialtype == 399) // Level Load
 		triggerline->special = 0; // Clear it out
+#ifdef _PS3
+	PS3_LineChanged(triggerline);
+#endif
 
 	return true;
 }
@@ -3039,6 +3091,9 @@ static void P_ProcessLineSpecial(line_t *line, mobj_t *mo, sector_t *callsec)
 					if (always || this->toptexture) this->toptexture = set->toptexture;
 					if (always || this->midtexture) this->midtexture = set->midtexture;
 					if (always || this->bottomtexture) this->bottomtexture = set->bottomtexture;
+#ifdef _PS3
+					PS3_SideChanged(this);
+#endif
 
 					if (lines[linenum].sidenum[1] == 0xffff)
 						continue; // One-sided stops here.
@@ -3048,6 +3103,9 @@ static void P_ProcessLineSpecial(line_t *line, mobj_t *mo, sector_t *callsec)
 					if (always || this->toptexture) this->toptexture = set->toptexture;
 					if (always || this->midtexture) this->midtexture = set->midtexture;
 					if (always || this->bottomtexture) this->bottomtexture = set->bottomtexture;
+#ifdef _PS3
+					PS3_SideChanged(this);
+#endif
 				}
 			}
 			break;
@@ -3079,6 +3137,9 @@ static void P_ProcessLineSpecial(line_t *line, mobj_t *mo, sector_t *callsec)
 
 			// Execute one time only
 			line->special = 0;
+#ifdef _PS3
+			PS3_LineChanged(line);
+#endif
 			break;
 
 		case 442: // Calls P_SetMobjState on mobjs of a given type in the tagged sectors
@@ -5006,6 +5067,10 @@ void P_UpdateSpecials(void)
 		for (i = 0; i < anim->numpics; i++)
 		{
 			pic = anim->basepic + ((leveltime/anim->speed + i) % anim->numpics);
+#ifdef _PS3
+			if (anim->istexture && texturetranslation[anim->basepic+i] != pic)
+				ps3_stamps.texanim = ps3_stamps.view;
+#endif
 			if (anim->istexture)
 				texturetranslation[anim->basepic+i] = pic;
 		}
@@ -6879,6 +6944,10 @@ void T_Scroll(scroll_t *s)
 			side = sides + s->affectee;
 			side->textureoffset += dx;
 			side->rowoffset += dy;
+#ifdef _PS3
+			if (dx | dy)
+				PS3_SideChanged(side);
+#endif
 			break;
 
 		case sc_floor: // scroll floor texture

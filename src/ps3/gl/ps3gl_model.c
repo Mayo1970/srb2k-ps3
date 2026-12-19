@@ -19,6 +19,11 @@ static ps3gl_model_entry_t s_models[PS3GL_MODEL_MAX_ENTRIES];
 static uint32_t s_model_count;
 static uint32_t s_model_bytes;  /* 128-byte aligned total, never above PS3GL_MODEL_VRAM_CAP */
 
+uint32_t ps3gl_ModelBytes(void)
+{
+    return s_model_bytes;
+}
+
 uint32_t ps3gl_ModelUpload(const void *data, uint32_t bytes)
 {
     ps3gl_flush_pending();
@@ -31,7 +36,10 @@ uint32_t ps3gl_ModelUpload(const void *data, uint32_t bytes)
     if (aligned > PS3GL_MODEL_VRAM_CAP - s_model_bytes) return 0;
 
     ptr = rsxMemalign(128, (uint32_t)aligned);
-    if (!ptr) return 0;
+    if (!ptr) {
+        ps3gl_vram_failed((uint32_t)aligned);
+        return 0;
+    }
     memcpy(ptr, data, bytes);
     if (rsxAddressToOffset(ptr, &offset)) {
         rsxFree(ptr);
@@ -61,6 +69,7 @@ static int draw_model_mesh(uint32_t pos0, uint32_t pos1, uint32_t uv, uint32_t i
     gcmContextData *ctx;
     float params[4];
     float color[4];
+    float consts[PS3GL_UNIFORM_SLOTS][4];
     uint32_t c;
 
     if (!ps3gl.current_program || count == 0) return 0;
@@ -86,11 +95,12 @@ static int draw_model_mesh(uint32_t pos0, uint32_t pos1, uint32_t uv, uint32_t i
     ps3gl_bind_program_fp();
 
     p = &ps3gl.programs[ps3gl.current_program - 1];
+    ps3gl_kart_constants(p, consts);
     if (m->mvp_const)
         rsxSetVertexProgramParameter(ctx, m->vp, m->mvp_const, ps3gl_get_mvp());
     for (int i = 0; i < PS3GL_UNIFORM_SLOTS; i++) {
         if (ps3gl.kart_model_uniform_const[i])
-            rsxSetVertexProgramParameter(ctx, m->vp, ps3gl.kart_model_uniform_const[i], p->uniforms[i]);
+            rsxSetVertexProgramParameter(ctx, m->vp, ps3gl.kart_model_uniform_const[i], consts[i]);
     }
     params[0] = weight;
     params[1] = 0.0f;

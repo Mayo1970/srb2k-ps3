@@ -14,7 +14,6 @@
 #include "ps3_perf.h"
 #include "gl/ps3gl.h"
 
-
 static gcmContextData *ps3_gcm_context;
 static gcmContextData *ps3_gcm_context_backup = (gcmContextData *)0xDEAD;
 static uint32_t ps3_display_width = 1280;
@@ -40,6 +39,51 @@ static void ps3_flip_handler(const uint32_t head)
 	ps3_flip_completed++;
 }
 
+#define RSX_TILE_ALIGN 0x10000u
+#define RSX_ALIGN(x, a) (((x) + (a) - 1) & ~((a) - 1))
+static int ps3_tiles_bound, ps3_zcull_bound;
+
+// Tiled surfaces need fewer memory page changes; Z-cull rejects hidden pixels in blocks.
+// Tile i covers colour buffer i, the next tile covers depth. Without them all still draws, slower.
+static void PS3_RSX_BindTiles(uint32_t size)
+{
+	char message[96];
+	s32 ret = -1;
+	int i;
+
+	if (gcmGetTiledPitchSize(ps3_color_pitch) == ps3_color_pitch)
+		for (i = 0; i <= RSX_FB_COUNT; i++)
+		{
+			const int depth = i == RSX_FB_COUNT;
+			ret = gcmSetTileInfo(i, GCM_LOCATION_RSX, depth ? ps3_depth_offset : ps3_color_offset[i],
+				size, ps3_color_pitch, depth ? GCM_COMPMODE_Z32_SEPSTENCIL : GCM_COMPMODE_DISABLED, 0, depth ? 2 : 0);
+			if (ret == 0)
+				ret = gcmBindTile(i);
+			if (ret != 0)
+				break;
+			ps3_tiles_bound++;
+		}
+	if (ps3_tiles_bound == RSX_FB_COUNT + 1)
+	{
+		ret = gcmBindZcull(0, ps3_depth_offset, RSX_ALIGN(ps3_display_width, 64), RSX_ALIGN(ps3_display_height, 64), 0,
+			GCM_ZCULL_Z24S8, GCM_SURFACE_CENTER_1, GCM_ZCULL_LESS, GCM_ZCULL_LONES,
+			GCM_SCULL_SFUNC_LESS, 0x80, 0xff);
+		ps3_zcull_bound = ret == 0;
+	}
+	snprintf(message, sizeof(message), "PS3_RSX: %d tiles, zcull %d, result 0x%x",
+		ps3_tiles_bound, ps3_zcull_bound, (unsigned)ret);
+	ps3_log(message);
+}
+
+static void PS3_RSX_UnbindTiles(void)
+{
+	if (ps3_zcull_bound)
+		gcmUnbindZcull(0);
+	ps3_zcull_bound = 0;
+	while (ps3_tiles_bound > 0)
+		gcmUnbindTile(--ps3_tiles_bound);
+}
+
 static int PS3_RSX_AllocFramebuffers(void)
 {
 	int i;
@@ -49,8 +93,9 @@ static int PS3_RSX_AllocFramebuffers(void)
 	#endif
 
 	ps3_color_pitch = ps3_display_width * 4;
-	color_size = ps3_color_pitch * ps3_display_height;
-	depth_size = ps3_display_width * ps3_display_height * 4;
+	// A tile region covers whole 64 KB blocks, and a Z-cull region whole 64-line rows.
+	color_size = RSX_ALIGN(ps3_color_pitch * RSX_ALIGN(ps3_display_height, 64), RSX_TILE_ALIGN);
+	depth_size = color_size;
 
 	for (i = 0; i < RSX_FB_COUNT; i++)
 	{
@@ -58,7 +103,7 @@ static int PS3_RSX_AllocFramebuffers(void)
 		snprintf(message, sizeof(message), "PS3_RSX allocation: framebuffer %d color bytes=%u", i, color_size);
 		ps3_log(message);
 #endif
-		ps3_color_buffer[i] = (uint32_t *)rsxMemalign(64, color_size);
+		ps3_color_buffer[i] = (uint32_t *)rsxMemalign(RSX_TILE_ALIGN, color_size);
 		if (!ps3_color_buffer[i] || rsxAddressToOffset(ps3_color_buffer[i], &ps3_color_offset[i]) != 0)
 		{
 			ps3_log("PS3_RSX_Init: framebuffer allocation failed");
@@ -72,12 +117,14 @@ static int PS3_RSX_AllocFramebuffers(void)
 	snprintf(message, sizeof(message), "PS3_RSX allocation: depth buffer bytes=%u", depth_size);
 	ps3_log(message);
 #endif
-	ps3_depth_buffer = (uint32_t *)rsxMemalign(64, depth_size);
+	ps3_depth_buffer = (uint32_t *)rsxMemalign(RSX_TILE_ALIGN, depth_size);
 	if (!ps3_depth_buffer || rsxAddressToOffset(ps3_depth_buffer, &ps3_depth_offset) != 0)
 	{
 		ps3_log("PS3_RSX_Init: depth buffer allocation failed");
 		return 0;
 	}
+	ps3gl_vram_fixed(RSX_FB_COUNT * color_size + depth_size);
+	PS3_RSX_BindTiles(color_size);
 	return 1;
 }
 
@@ -234,11 +281,22 @@ static void PS3_RSX_StampBegin(void)
 	{
 		const u64 start = gcmGetTimeStamp(index), end = gcmGetTimeStamp(index + 1);
 		if (end > start)
-			PS3_Perf_Gpu(end - start);
+			PS3_Perf_Gpu(end - start, (double)gcmGetReport(GCM_ZPASS_PIXEL_CNT, index + 1)
+				/ (double)(ps3_display_width * ps3_display_height));
 	}
 	ps3_stamped[ps3_current_fb] = ps3_perf_on;
 	if (ps3_perf_on)
+	{
 		rsxSetReport(ps3_gcm_context, GCM_ZPASS_PIXEL_CNT, index);
+		rsxSetClearReport(ps3_gcm_context, GCM_ZPASS_PIXEL_CNT);
+		// ZPASS_PIXEL_COUNT_ENABLE: librsx has no call for it.
+		if (ps3_gcm_context->current + 2 <= ps3_gcm_context->end)
+		{
+			ps3_gcm_context->current[0] = (1 << 18) | 0x17cc;
+			ps3_gcm_context->current[1] = 1;
+			ps3_gcm_context->current += 2;
+		}
+	}
 }
 
 void PS3_RSX_BeginFrame(void)
@@ -250,6 +308,11 @@ void PS3_RSX_BeginFrame(void)
 	PS3_RSX_WaitFlips(0);
 	PS3_RSX_StampBegin();
 	PS3_RSX_SetRenderTarget(ps3_current_fb);
+	if (ps3_zcull_bound)
+	{
+		rsxSetZCullControl(ps3_gcm_context, GCM_ZCULL_LESS, GCM_ZCULL_LONES);
+		rsxSetZCullEnable(ps3_gcm_context, cv_ps3zcull.value != 0, 0);
+	}
 	ps3gl_begin_frame();
 }
 
@@ -281,6 +344,7 @@ void PS3_RSX_Shutdown(void)
 	}
 	if (ps3_gcm_context)
 		rsxFinish(ps3_gcm_context, 1);
+	PS3_RSX_UnbindTiles();
 	for (i = 0; i < RSX_FB_COUNT; i++)
 	{
 		if (ps3_color_buffer[i])

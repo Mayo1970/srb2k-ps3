@@ -1815,6 +1815,9 @@ void T_MarioBlockChecker(levelspecthink_t *block)
 		sides[masterline->sidenum[0]].midtexture = sides[masterline->sidenum[0]].bottomtexture;
 	else
 		sides[masterline->sidenum[0]].midtexture = sides[masterline->sidenum[0]].toptexture;
+#ifdef _PS3
+	PS3_SideChanged(&sides[masterline->sidenum[0]]);
+#endif
 }
 
 // This is the Thwomp's 'brain'. It looks around for players nearby, and if
@@ -1844,6 +1847,9 @@ void T_ThwompSector(levelspecthink_t *thwomp)
 	if (--thwomp->distance > 0)
 	{
 		sides[thwomp->sourceline->sidenum[0]].midtexture = sides[thwomp->sourceline->sidenum[0]].toptexture;
+#ifdef _PS3
+		PS3_SideChanged(&sides[thwomp->sourceline->sidenum[0]]);
+#endif
 		//sides[thwomp->sourceline->sidenum[0]].midtexture = sides[thwomp->sourceline->sidenum[0]].bottomtexture;
 		return;
 	}
@@ -1875,6 +1881,9 @@ void T_ThwompSector(levelspecthink_t *thwomp)
 
 		// Set the texture from the lower one (normal)
 		sides[thwomp->sourceline->sidenum[0]].midtexture = sides[thwomp->sourceline->sidenum[0]].bottomtexture;
+#ifdef _PS3
+		PS3_SideChanged(&sides[thwomp->sourceline->sidenum[0]]);
+#endif
 		/// \note this should only have to be done once, but is already done repeatedly, above
 
 		if (thwomp->sourceline->flags & ML_EFFECT5)
@@ -1915,6 +1924,9 @@ void T_ThwompSector(levelspecthink_t *thwomp)
 
 		// Set the texture from the upper one (angry)
 		sides[thwomp->sourceline->sidenum[0]].midtexture = sides[thwomp->sourceline->sidenum[0]].toptexture;
+#ifdef _PS3
+		PS3_SideChanged(&sides[thwomp->sourceline->sidenum[0]]);
+#endif
 
 		if (thwomp->sourceline->flags & ML_EFFECT5)
 			thwomp->speed = thwomp->sourceline->dy/8;

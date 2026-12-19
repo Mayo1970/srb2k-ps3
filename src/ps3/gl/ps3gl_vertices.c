@@ -23,6 +23,7 @@ void ps3gl_vring_init(void)
                PS3GL_VRING_SIZE);
         return;
     }
+    ps3gl_vram_fixed(PS3GL_VRING_SIZE);
     rsxAddressToOffset(ps3gl.vring.base, &ps3gl.vring.base_off);
     ps3gl.vring.head    = 0;
     ps3gl.vring.cur_seg = 0;
@@ -76,18 +77,20 @@ void *ps3gl_vring_alloc_bytes(uint32_t bytes, uint32_t align, uint32_t *out_offs
     return ptr;
 }
 
-int ps3gl_cring_alloc(uint32_t bytes, uint64_t *out_ea, uint32_t *out_io_off)
+/* Gives the free rest of this frame's segment; ps3gl_cring_commit then keeps the bytes in use. */
+int ps3gl_cring_open(uint64_t *out_ea, uint32_t *out_io_off, uint32_t *out_cap)
 {
-    uint32_t head, segment, relative, offset;
+    uint32_t head, segment, relative, offset, bytes;
     uintptr_t io_begin, address;
     uint8_t *ptr;
 
-    if (!bytes || !out_ea || !out_io_off || !ps3_rsx_io_base
+    if (!out_ea || !out_io_off || !out_cap || !ps3_rsx_io_base
         || ps3_rsx_io_size < PS3GL_CRING_END)
         return 0;
     head = (ps3gl.vring.cring_head + 127u) & ~127u;
-    if (head > PS3GL_CRING_SEGMENT || bytes > PS3GL_CRING_SEGMENT - head)
+    if (head >= PS3GL_CRING_SEGMENT)
         return 0;
+    bytes = PS3GL_CRING_SEGMENT - head;
     segment = (uint32_t)ps3gl.vring.cur_seg * PS3GL_CRING_SEGMENT;
     relative = PS3GL_CRING_FIRST + segment + head;
     if (relative < PS3GL_CRING_FIRST || relative > PS3GL_CRING_END
@@ -102,8 +105,13 @@ int ps3gl_cring_alloc(uint32_t bytes, uint64_t *out_ea, uint32_t *out_io_off)
         return 0;
     *out_ea = (uint64_t)address;
     *out_io_off = offset;
-    ps3gl.vring.cring_head = head + bytes;
+    *out_cap = bytes;
     return 1;
+}
+
+void ps3gl_cring_commit(uint32_t bytes)
+{
+    ps3gl.vring.cring_head = ((ps3gl.vring.cring_head + 127u) & ~127u) + bytes;
 }
 
 ps3gl_vertex_t *ps3gl_vring_alloc(int count, uint32_t *out_offset)

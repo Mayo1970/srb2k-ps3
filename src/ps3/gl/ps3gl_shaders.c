@@ -4,6 +4,7 @@
 #include "ps3gl.h"
 #include "ps3gl_shader_data.h"
 #include "ps3gl_kart_shader_data.h"
+#include <math.h>
 #include <stdio.h>
 #ifdef PS3_DEBUG
 #include "../ps3_platform.h"
@@ -114,6 +115,7 @@ static void load_kart_shaders(void)
         { kart_fp_water_data,    sizeof(kart_fp_water_data) },
         { kart_fp_fog_data,      sizeof(kart_fp_fog_data) },
         { kart_fp_sky_data,      sizeof(kart_fp_sky_data) },
+        { kart_fp_software_tint_data, sizeof(kart_fp_software_tint_data) },
     };
 
     for (int i = 0; i < PS3GL_KART_FP_COUNT; i++) {
@@ -239,6 +241,37 @@ static void upload_mvp(gcmContextData *ctx, ps3gl_shader_t *s)
     }
 }
 
+/* An empty tint changes nothing, so those draws use the shorter program. */
+static int kart_fp(const ps3gl_program_t *p)
+{
+    return p->fp_index == PS3GL_KART_FP_SOFTWARE && p->uniforms[1][3] > 0.0f
+        ? PS3GL_KART_FP_SOFTWARE_TINT : p->fp_index;
+}
+
+/* The uniform part of the lighting equation, once for each batch and not for each pixel.
+ * kart_common.cgh gives the layout of out[1] and out[3]. */
+void ps3gl_kart_constants(const ps3gl_program_t *p, float out[PS3GL_UNIFORM_SLOTS][4])
+{
+    const float *tint = p->uniforms[1], *light = p->uniforms[3];
+    const float strength = tint[3] > 0.0f ? 3.0f * sqrtf(tint[3]) : 0.0f;
+    const float range = light[2] - light[1];
+    float lightnum = light[0] / 17.0f;
+
+    if (lightnum < 0.0f) lightnum = 0.0f;
+    if (lightnum > 15.0f) lightnum = 15.0f;
+    memcpy(out[0], p->uniforms[0], sizeof(out[0]));
+    out[1][0] = tint[0] * strength;
+    out[1][1] = tint[1] * strength;
+    out[1][2] = tint[2] * strength;
+    out[1][3] = 1.0f - strength;
+    memcpy(out[2], p->uniforms[2], sizeof(out[2]));
+    out[3][0] = (15.0f - lightnum) * 4.0f;
+    /* GLSL divides by zero on an empty range and clamps: a large scale gives the same steps. */
+    out[3][1] = range != 0.0f ? 31.0f / range : 1000000.0f;
+    out[3][2] = -light[1] / 31.0f * out[3][1];
+    out[3][3] = light[3];
+}
+
 void ps3gl_apply_shader(void)
 {
     gcmContextData *ctx = ps3gl_get_ctx();
@@ -246,16 +279,19 @@ void ps3gl_apply_shader(void)
 
     if (ps3gl.current_program) {
         ps3gl_program_t *p = &ps3gl.programs[ps3gl.current_program - 1];
-        ps3gl_shader_t *s = &ps3gl.kart[p->fp_index];
+        const int fp = kart_fp(p);
+        ps3gl_shader_t *s = &ps3gl.kart[fp];
 
         bind_vp(ctx, s);
-        bind_fp(ctx, s, PS3GL_TENV_COUNT + p->fp_index);
+        bind_fp(ctx, s, PS3GL_TENV_COUNT + fp);
         upload_mvp(ctx, s);
         if (ps3gl.uniforms_uploaded_program != ps3gl.current_program || p->uniforms_dirty) {
+            float consts[PS3GL_UNIFORM_SLOTS][4];
+            ps3gl_kart_constants(p, consts);
             for (int i = 0; i < PS3GL_UNIFORM_SLOTS; i++) {
                 if (ps3gl.kart_uniform_const[i])
                     rsxSetVertexProgramParameter(ctx, s->vp, ps3gl.kart_uniform_const[i],
-                                                 p->uniforms[i]);
+                                                 consts[i]);
             }
             p->uniforms_dirty = 0;
             ps3gl.uniforms_uploaded_program = ps3gl.current_program;
@@ -284,7 +320,7 @@ void ps3gl_bind_program_fp(void)
 {
     if (!ps3gl.current_program) return;
     const ps3gl_program_t *p = &ps3gl.programs[ps3gl.current_program - 1];
-    bind_fp(ps3gl_get_ctx(), &ps3gl.kart[p->fp_index], PS3GL_TENV_COUNT + p->fp_index);
+    bind_fp(ps3gl_get_ctx(), &ps3gl.kart[kart_fp(p)], PS3GL_TENV_COUNT + kart_fp(p));
 }
 
 /* Programs: r_opengl.c shader index -> Kart fragment program.
@@ -387,6 +423,7 @@ void ps3gl_shaders_init(void)
 
 void ps3gl_shaders_shutdown(void) { ps3gl_flush_pending(); }
 void ps3gl_bind_program_fp(void) {}
+void ps3gl_kart_constants(const ps3gl_program_t *p, float out[PS3GL_UNIFORM_SLOTS][4]) { (void)p; (void)out; }
 
 int ps3gl_shader_key(void) { return PS3GL_TENV_DISABLED; }
 

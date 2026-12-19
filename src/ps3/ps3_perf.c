@@ -66,6 +66,7 @@ static double perf_period_secs;
 static unsigned int perf_period_frames;
 
 static double perf_gpu_sum, perf_gpu_max; // ms
+static double perf_gpu_screens;
 static unsigned int perf_gpu_frames;
 
 static double PerfMs(unsigned long long ticks)
@@ -92,6 +93,16 @@ static double PerfUsPerCall(int bucket)
 	return perf_sum[bucket] * 1000.0 / (double)perf_calls_sum[bucket];
 }
 
+static void PerfPrintVram(void)
+{
+	ps3gl_vram_stats_t vram;
+
+	ps3gl_VramStats(&vram);
+	CONS_Printf("vram: textures %.1f MB models %.1f MB free %.1f MB | failed %u (last %u KB)\n",
+		vram.textures / 1048576.0, vram.models / 1048576.0, vram.free / 1048576.0,
+		(unsigned int)vram.fails, (unsigned int)(vram.fail_bytes >> 10));
+}
+
 static void PerfResetPeriod(void)
 {
 	memset(perf_sum, 0, sizeof perf_sum);
@@ -100,7 +111,7 @@ static void PerfResetPeriod(void)
 	memset(perf_draws_sum, 0, sizeof perf_draws_sum);
 	memset(perf_calls_sum, 0, sizeof perf_calls_sum);
 	perf_merged_sum = 0;
-	perf_gpu_sum = perf_gpu_max = 0.0;
+	perf_gpu_sum = perf_gpu_max = perf_gpu_screens = 0.0;
 	perf_gpu_frames = 0;
 	memset(gl_poly_sum, 0, sizeof gl_poly_sum);
 	memset(gl_tex_sum, 0, sizeof gl_tex_sum);
@@ -140,11 +151,12 @@ void PS3_Perf_Count(int counter, unsigned n)
 	perf_cnt[counter] += n;
 }
 
-void PS3_Perf_Gpu(unsigned long long ns)
+void PS3_Perf_Gpu(unsigned long long ns, double screens)
 {
 	double ms = (double)ns / 1000000.0;
 
 	perf_gpu_sum += ms;
+	perf_gpu_screens += screens;
 	if (ms > perf_gpu_max)
 		perf_gpu_max = ms;
 	perf_gpu_frames++;
@@ -347,20 +359,29 @@ void PS3_Perf_FrameEnd(void)
 			perf_sum[PS3_PERF_FOFLOOP] / n,
 			perf_sum[PS3_PERF_POLYOBJ] / n,
 			bsp_walk);
+	CONS_Printf("kept: segs %u made %u | planes %u made %u | %u KB | stale %u\n",
+		PerfAvgDraws(perf_cnt_sum[PS3_PERF_CNT_SEGKEPT], n),
+		PerfAvgDraws(perf_cnt_sum[PS3_PERF_CNT_SEGMADE], n),
+		PerfAvgDraws(perf_cnt_sum[PS3_PERF_CNT_PLANEKEPT], n),
+		PerfAvgDraws(perf_cnt_sum[PS3_PERF_CNT_PLANEMADE], n),
+		PerfAvgDraws(perf_cnt_sum[PS3_PERF_CNT_KEPTKB], n),
+		(unsigned int)perf_cnt_sum[PS3_PERF_CNT_KEPTSTALE]);
 	CONS_Printf("batch: total %.2f sort %.2f submit %.2f | spu wait %.2f jobs %u fb %u\n",
 		perf_sum[PS3_PERF_BATCH] / n, perf_sum[PS3_PERF_BATCHSORT] / n,
 		PerfMs(gl_submit_sum[PS3_PERF_BATCH]) / n,
 		perf_sum[PS3_PERF_SPUWAIT] / n,
 		PerfAvgDraws(perf_cnt_sum[PS3_PERF_CNT_SPU_JOBS], n),
 		PerfAvgDraws(perf_cnt_sum[PS3_PERF_CNT_SPU_FALLBACKS], n));
-	CONS_Printf("gpu: %.1f/%.1f (%u frames) | drops %u | nodes %u (planes %u) changes: kind %u tex %u light %u\n",
+	CONS_Printf("gpu: %.1f/%.1f (%u frames) | drops %u | nodes %u (planes %u) changes: kind %u tex %u light %u | px %.2fx zcull %d\n",
 		perf_gpu_frames ? perf_gpu_sum / perf_gpu_frames : 0.0, perf_gpu_max, perf_gpu_frames,
 		PerfAvgDraws(perf_cnt_sum[PS3_PERF_CNT_DROPS], n),
 		PerfAvgDraws(perf_cnt_sum[PS3_PERF_CNT_NODES], n),
 		PerfAvgDraws(perf_cnt_sum[PS3_PERF_CNT_NODEPLANES], n),
 		PerfAvgDraws(perf_cnt_sum[PS3_PERF_CNT_NODEKIND], n),
 		PerfAvgDraws(perf_cnt_sum[PS3_PERF_CNT_NODETEX], n),
-		PerfAvgDraws(perf_cnt_sum[PS3_PERF_CNT_NODELIGHT], n));
+		PerfAvgDraws(perf_cnt_sum[PS3_PERF_CNT_NODELIGHT], n),
+		perf_gpu_frames ? perf_gpu_screens / perf_gpu_frames : 0.0, cv_ps3zcull.value);
+	PerfPrintVram();
 
 	PerfResetPeriod();
 	// The next period starts with the next frame, so the switch never splits a Begin/End pair.

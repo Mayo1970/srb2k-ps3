@@ -41,6 +41,7 @@
 #include "../m_cheat.h"
 #ifdef _PS3
 #include "../ps3/ps3_perf.h"
+#include "../ps3/ps3_mem.h"
 #endif
 
 #ifdef ESLOPE
@@ -84,7 +85,6 @@ static inline void PS3_I2D6(INT32 a, INT32 b, INT32 c, INT32 d, INT32 e, INT32 f
 // Fixed-point endpoints of each static seg, filled once per level (polyobject segs move, so they are skipped).
 static fixed_t *ps3_segends = NULL;
 
-static UINT32 ps3_viewcount = 0; // views drawn; 0 is never a view
 static boolean ps3_sidecull = false; // skip sprites beside the view
 static float ps3_sidetan = 0.0f; // tangent of the half angle for that
 
@@ -394,6 +394,229 @@ static FUINT HWR_CalcWallLight(FUINT lightnum, fixed_t v1x, fixed_t v1y, fixed_t
 	return (FUINT)finallight;
 }
 
+#ifdef _PS3
+// ==========================================================================
+// Kept walls and floors (from the Wii port)
+// ==========================================================================
+// What a seg or plane was built into is drawn again until a hash of its inputs changes.
+
+#define PS3_KEPTBLOCK (256*1024)
+#define PS3_KEPTMAX (16*1024*1024)
+#define PS3_KEPTRESERVE (24*1024*1024) // memory left to the rest of the game
+#define PS3_SEGWALLS 64 // a seg with more walls is not kept
+#define PS3_FOFPLANES 16384 // places for FOF planes, shared by hash; a power of two
+#define PS3_SEGENDS_POLY 1.0e30f // ends[0] of a polyobject's seg
+
+typedef struct
+{
+	FOutVector v[4];
+	extracolormap_t *colormap;
+	INT32 light;
+	INT32 tex; // -1: none
+	FBITFIELD blend;
+	UINT8 trans; // for HWR_AddTransparentWall, else for HWR_ProjectWall
+	UINT8 alpha;
+	UINT8 fogwall;
+} __attribute__((aligned(128))) ps3keptwall_t; // one cache line
+
+typedef struct
+{
+	UINT64 sig; // 0: nothing kept
+	ps3keptwall_t *walls;
+	UINT32 checked; // the view sig was last made and found right in; 0: make it in every view
+	UINT8 numwalls, maxwalls;
+	UINT8 animated; // its side has an animated texture
+} ps3keptseg_t;
+
+typedef struct
+{
+	UINT64 sig; // 0: nothing kept
+	FOutVector *verts;
+	UINT32 numverts, maxverts;
+} ps3keptplane_t;
+
+// One struct, not many statics: each static takes a TOC entry.
+static struct
+{
+	float *ends; // x1, y1, x2, y2 of each seg, read in place of the seg itself
+	ps3keptseg_t *segs; // one per seg
+	ps3keptplane_t *planes; // floor and ceiling of each subsector
+	ps3keptplane_t *fofplanes;
+	size_t numplanes;
+	UINT8 *block; // what is left of the last block
+	size_t blockleft, bytes;
+	UINT64 settings; // hash of what else changes the walls; every other hash starts from it
+	UINT32 settingsview; // the view it last changed in
+	boolean noting, notebad;
+	INT32 notetex; // the texture bound for the next wall
+	UINT32 numnotes, warnings;
+	UINT32 segkept, segmade, planekept, planemade, stale;
+	ps3keptwall_t notes[PS3_SEGWALLS];
+} ps3kept;
+
+static void PS3_LevelTables(void);
+
+// Level memory: the zone frees it with the level, then PS3_LevelTables starts over.
+static void *PS3_KeptAlloc(size_t bytes)
+{
+	UINT8 *p;
+
+	bytes = (bytes + 127) & ~(size_t)127;
+	if (bytes > ps3kept.blockleft)
+	{
+		if (bytes > PS3_KEPTBLOCK || ps3kept.bytes + PS3_KEPTBLOCK > PS3_KEPTMAX
+			|| ps3_mem_get_available_bytes() < PS3_KEPTRESERVE)
+			return NULL;
+		p = Z_Malloc(PS3_KEPTBLOCK + 127, PU_LEVEL, NULL);
+		ps3kept.block = (UINT8 *)(((size_t)p + 127) & ~(size_t)127);
+		ps3kept.blockleft = PS3_KEPTBLOCK;
+		ps3kept.bytes += PS3_KEPTBLOCK;
+	}
+	p = ps3kept.block;
+	ps3kept.block += bytes;
+	ps3kept.blockleft -= bytes;
+	return p;
+}
+
+// Once a view, before the BSP walk.
+static void PS3_KeptBeginView(void)
+{
+	// Mixed at once: as a plain number it could cancel out a change in the value mixed in next.
+	const UINT64 settings = PS3_Mix(0xCBF29CE484222325ULL, ((UINT64)ps3_stamps.all << 8)
+		| ((UINT32)cv_grfakecontrast.value << 1) | (cv_grshaders.value && gr_shadersavailable));
+
+	if (++ps3_stamps.view == 0)
+		ps3_stamps.view = 1;
+	if (!ps3_segends)
+		PS3_LevelTables();
+	if (settings != ps3kept.settings)
+	{
+		ps3kept.settings = settings;
+		ps3kept.settingsview = ps3_stamps.view;
+	}
+}
+
+static void PS3_KeptEndView(boolean skybox)
+{
+	PS3_Perf_Count(PS3_PERF_CNT_SEGKEPT, ps3kept.segkept);
+	PS3_Perf_Count(PS3_PERF_CNT_SEGMADE, ps3kept.segmade);
+	PS3_Perf_Count(PS3_PERF_CNT_PLANEKEPT, ps3kept.planekept);
+	PS3_Perf_Count(PS3_PERF_CNT_PLANEMADE, ps3kept.planemade);
+	PS3_Perf_Count(PS3_PERF_CNT_KEPTSTALE, ps3kept.stale);
+	if (!skybox)
+		PS3_Perf_Count(PS3_PERF_CNT_KEPTKB, (unsigned)(ps3kept.bytes >> 10));
+	ps3kept.segkept = ps3kept.segmade = ps3kept.planekept = ps3kept.planemade = ps3kept.stale = 0;
+}
+
+static void PS3_KeptStale(const char *kind, size_t num)
+{
+	ps3kept.stale++;
+	if (ps3kept.warnings < 20)
+	{
+		ps3kept.warnings++;
+		CONS_Printf("ps3_keep: stale %s %s\n", kind, sizeu1(num));
+	}
+}
+
+// What R_FakeFlat does to a sector it does not stand in for, without the call.
+static inline boolean PS3_PlainSector(sector_t *sec)
+{
+	if (sec->midmap == -1 && sec->heightsec != -1)
+		return false;
+	sec->extra_colormap = (sec->midmap >= 0 && (size_t)sec->midmap < num_extra_colormaps)
+		? &extra_colormaps[sec->midmap] : NULL;
+	return true;
+}
+
+// Returns the kept corners, or NULL and the place to keep them in (NULL: do not keep).
+// Only corners are kept, so the light, colormap and alpha may change.
+static FOutVector *PS3_KeptPlane(const extrasubsector_t *xsub, boolean isceiling, fixed_t fixedheight, lumpnum_t lumpnum,
+	const sector_t *FOFsector, const pslope_t *slope, ps3keptplane_t **place, UINT64 *sig)
+{
+	const sector_t *sec = FOFsector ? FOFsector : gr_frontsector;
+	const size_t n = (size_t)(xsub - extrasubsectors);
+	ps3keptplane_t *k;
+	UINT64 h = ps3kept.settings;
+
+	*place = NULL;
+	if (!cv_ps3keep.value || !ps3kept.planes || !sec || xsub < extrasubsectors || n >= ps3kept.numplanes)
+		return NULL;
+
+	h = PS3_Mix(h, ((UINT64)(UINT32)(slope ? 0 : fixedheight) << 32) | (UINT32)lumpnum);
+	h = PS3_MixSlope(h, slope);
+	if (isceiling)
+	{
+		h = PS3_Mix(h, ((UINT64)(UINT32)sec->ceiling_xoffs << 32) | (UINT32)sec->ceiling_yoffs);
+		h = PS3_Mix(h, sec->ceilingpic_angle);
+	}
+	else
+	{
+		h = PS3_Mix(h, ((UINT64)(UINT32)sec->floor_xoffs << 32) | (UINT32)sec->floor_yoffs);
+		h = PS3_Mix(h, sec->floorpic_angle);
+	}
+	if (FOFsector)
+	{
+		const UINT64 which = PS3_Mix(PS3_Mix(n * 2 + !!isceiling, (UINT64)(FOFsector - sectors)), 0);
+
+		k = &ps3kept.fofplanes[which & (PS3_FOFPLANES - 1)];
+		h = PS3_Mix(h, which);
+	}
+	else
+		k = &ps3kept.planes[n * 2 + !!isceiling];
+	*place = k;
+	*sig = h ? h : 1;
+	if (k->sig != *sig)
+		return NULL;
+	ps3kept.planekept++;
+	return cv_ps3keep.value == 1 ? k->verts : NULL;
+}
+
+static void PS3_KeepPlane(ps3keptplane_t *k, UINT64 sig, const FOutVector *verts, UINT32 numverts)
+{
+	const size_t bytes = (numverts * sizeof (*verts) + 127) & ~(size_t)127;
+
+	if (k->sig == sig && (k->numverts != numverts || memcmp(k->verts, verts, numverts * sizeof (*verts))))
+	{
+		const boolean fof = (k >= ps3kept.fofplanes && k < ps3kept.fofplanes + PS3_FOFPLANES);
+		PS3_KeptStale(fof ? "FOF plane" : "plane", (size_t)(k - (fof ? ps3kept.fofplanes : ps3kept.planes)));
+	}
+	k->sig = 0;
+	if (numverts > k->maxverts)
+	{
+		k->maxverts = 0;
+		if (!(k->verts = PS3_KeptAlloc(bytes)))
+			return;
+		k->maxverts = (UINT32)(bytes / sizeof (*verts));
+	}
+	M_Memcpy(k->verts, verts, numverts * sizeof (*verts));
+	k->numverts = numverts;
+	k->sig = sig;
+	ps3kept.planemade++;
+}
+
+static void PS3_NoteWall(boolean trans, const FOutVector *v, const FSurfaceInfo *surf, INT32 tex, FBITFIELD blend,
+	boolean fogwall, INT32 light, extracolormap_t *colormap)
+{
+	ps3keptwall_t *w;
+
+	if (ps3kept.numnotes >= PS3_SEGWALLS)
+	{
+		ps3kept.notebad = true;
+		return;
+	}
+	w = &ps3kept.notes[ps3kept.numnotes++];
+	memset(w, 0, sizeof (*w)); // PS3_KeepSeg compares the padding too
+	M_Memcpy(w->v, v, sizeof (w->v));
+	w->colormap = colormap;
+	w->light = light;
+	w->tex = tex;
+	w->blend = blend;
+	w->trans = !!trans;
+	w->alpha = trans ? surf->PolyColor.s.alpha : 255;
+	w->fogwall = !!fogwall;
+}
+#endif
+
 // ==========================================================================
 // Floor and ceiling generation from subsectors
 // ==========================================================================
@@ -423,6 +646,11 @@ void HWR_RenderPlane(extrasubsector_t *xsub, boolean isceiling, fixed_t fixedhei
 
 	static FOutVector *planeVerts = NULL;
 	static UINT16 numAllocedPlaneVerts = 0;
+#ifdef _PS3
+	FOutVector *drawverts;
+	ps3keptplane_t *place;
+	UINT64 sig = 0;
+#endif
 
 	// no convex poly were generated for this subsector
 	if (!xsub->planepoly)
@@ -445,9 +673,20 @@ void HWR_RenderPlane(extrasubsector_t *xsub, boolean isceiling, fixed_t fixedhei
 			slope = gr_frontsector->c_slope;
 	}
 
+#ifndef _PS3 // every corner gets its own height below
 	// Set fixedheight to the slope's height from our viewpoint, if we have a slope
 	if (slope)
 		fixedheight = P_GetZAt(slope, viewx, viewy);
+#endif
+#endif
+
+#ifdef _PS3
+	drawverts = PS3_KeptPlane(xsub, isceiling, fixedheight, lumpnum, FOFsector, slope, &place, &sig);
+	if (drawverts)
+	{
+		nrPlaneVerts = (INT32)place->numverts;
+		goto draw;
+	}
 #endif
 
 	height = FIXED_TO_FLOAT(fixedheight);
@@ -672,6 +911,12 @@ void HWR_RenderPlane(extrasubsector_t *xsub, boolean isceiling, fixed_t fixedhei
 	}
 #endif // _PS3
 
+#ifdef _PS3
+	drawverts = planeVerts;
+	if (place)
+		PS3_KeepPlane(place, sig, planeVerts, (UINT32)nrPlaneVerts);
+draw:
+#endif
 	HWR_Lighting(&Surf, lightlevel, planecolormap);
 
 	if (PolyFlags & (PF_Translucent|PF_Fog))
@@ -689,7 +934,11 @@ void HWR_RenderPlane(extrasubsector_t *xsub, boolean isceiling, fixed_t fixedhei
 	else
 		HWD.pfnSetShader(1);	// floor shader
 
+#ifdef _PS3
+	HWD.pfnDrawPolygon(&Surf, drawverts, nrPlaneVerts, PolyFlags);
+#else
 	HWD.pfnDrawPolygon(&Surf, planeVerts, nrPlaneVerts, PolyFlags);
+#endif
 }
 
 #ifdef WALLSPLATS
@@ -784,6 +1033,10 @@ FBITFIELD HWR_TranstableToAlpha(INT32 transtablenum, FSurfaceInfo *pSurf)
 //
 void HWR_ProjectWall(FOutVector *wallVerts, FSurfaceInfo *pSurf, FBITFIELD blendmode, INT32 lightlevel, extracolormap_t *wallcolormap)
 {
+#ifdef _PS3
+	if (ps3kept.noting)
+		PS3_NoteWall(false, wallVerts, pSurf, ps3kept.notetex, blendmode, false, lightlevel, wallcolormap);
+#endif
 	HWR_Lighting(pSurf, lightlevel, wallcolormap);
 
 	HWD.pfnSetShader(2);	// wall shader
@@ -1047,6 +1300,9 @@ void HWR_SplitWall(sector_t *sector, FOutVector *wallVerts, INT32 texnum, FSurfa
 void HWR_DrawSkyWall(FOutVector *wallVerts, FSurfaceInfo *Surf)
 {
 	HWD.pfnSetTexture(NULL);
+#ifdef _PS3
+	ps3kept.notetex = -1;
+#endif
 	// no texture
 	wallVerts[3].t = wallVerts[2].t = 0;
 	wallVerts[0].t = wallVerts[1].t = 0;
@@ -1076,28 +1332,58 @@ static inline fixed_t PS3_FixedTrunc(fixed_t f)
 	return f >= 0 ? (f >> FRACBITS) : -((-f) >> FRACBITS);
 }
 
-static void PS3_FillSegEnds(void)
+// The tables that live as long as the level, made at its first view.
+static void PS3_LevelTables(void)
 {
 	size_t i;
-	if (!numsegs)
-		return;
-	Z_Malloc(numsegs * 4 * sizeof (fixed_t), PU_LEVEL, &ps3_segends);
+
+	Z_Malloc((numsegs + 1) * 4 * sizeof (fixed_t), PU_LEVEL, &ps3_segends);
+	ps3kept.ends = Z_Malloc((numsegs + 1) * 4 * sizeof (float), PU_LEVEL, NULL);
 	for (i = 0; i < numsegs; i++)
 	{
 		const polyvertex_t *p1 = (const polyvertex_t *)segs[i].pv1;
 		const polyvertex_t *p2 = (const polyvertex_t *)segs[i].pv2;
 		fixed_t *e = &ps3_segends[i * 4];
-		e[0] = p1 ? FLOAT_TO_FIXED(p1->x) : 0;
-		e[1] = p1 ? FLOAT_TO_FIXED(p1->y) : 0;
-		e[2] = p2 ? FLOAT_TO_FIXED(p2->x) : 0;
-		e[3] = p2 ? FLOAT_TO_FIXED(p2->y) : 0;
+		float *f = &ps3kept.ends[i * 4];
+
+		f[0] = p1 ? p1->x : 0.0f;
+		f[1] = p1 ? p1->y : 0.0f;
+		f[2] = p2 ? p2->x : 0.0f;
+		f[3] = p2 ? p2->y : 0.0f;
+		e[0] = FLOAT_TO_FIXED(f[0]);
+		e[1] = FLOAT_TO_FIXED(f[1]);
+		e[2] = FLOAT_TO_FIXED(f[2]);
+		e[3] = FLOAT_TO_FIXED(f[3]);
+		if (segs[i].polyseg)
+			f[0] = PS3_SEGENDS_POLY;
 	}
+
+	ps3kept.segs = Z_Calloc((numsegs + 1) * sizeof (*ps3kept.segs), PU_LEVEL, NULL);
+	ps3kept.numplanes = addsubsector;
+	ps3kept.planes = Z_Calloc((addsubsector + 1) * 2 * sizeof (*ps3kept.planes), PU_LEVEL, NULL);
+	ps3kept.fofplanes = Z_Calloc(PS3_FOFPLANES * sizeof (*ps3kept.fofplanes), PU_LEVEL, NULL);
+	ps3kept.block = NULL;
+	ps3kept.blockleft = 0;
+	ps3kept.bytes = 0;
+	ps3kept.warnings = 0;
 }
 #else
 #define PS3WF(v) FIXED_TO_FLOAT(v)
 #endif
 
+#ifdef _PS3
+// Remembers the texture that the next wall is drawn with.
+static GLTexture_t *PS3_NoteTexture(INT32 tex)
+{
+	ps3kept.notetex = tex;
+	return HWR_GetTexture(tex);
+}
+#define HWR_GetTexture PS3_NoteTexture
+
+static void PS3_BuildSeg(void)
+#else
 void HWR_ProcessSeg(void) // Sort of like GLWall::Process in GZDoom
+#endif
 {
 	FOutVector wallVerts[4];
 	v2d_t vs, ve; // start, end vertices of 2d line (view from above)
@@ -1137,8 +1423,6 @@ void HWR_ProcessSeg(void) // Sort of like GLWall::Process in GZDoom
 
 #ifdef ESLOPE
 #ifdef PS3_SEG_FLOATS
-	if (!ps3_segends)
-		PS3_FillSegEnds();
 	if (ps3_segends && gr_curline >= segs && gr_curline < segs + numsegs)
 	{
 		const fixed_t *e = &ps3_segends[(size_t)(gr_curline - segs) * 4];
@@ -2194,6 +2478,223 @@ void HWR_ProcessSeg(void) // Sort of like GLWall::Process in GZDoom
 //Hurdler: end of 3d-floors test
 }
 
+#ifdef _PS3
+#undef HWR_GetTexture
+
+// Hash of what the walls on a sector's lines are drawn from, made once a view.
+static void PS3_MakeSectorSig(sector_t *sec)
+{
+	const ffloor_t *rover;
+	boolean keep = (sec->heightsec == -1);
+	UINT64 h = sec->ps3lightview == ps3_stamps.view ? sec->ps3lightsig : PS3_LightListSig(sec);
+	INT32 i;
+
+	h = PS3_Mix(h, ((UINT64)(UINT32)sec->floorheight << 32) | (UINT32)sec->floorpic);
+	h = PS3_Mix(h, ((UINT64)(UINT32)sec->ceilingpic << 32) | ((UINT32)(UINT16)sec->lightlevel << 16) | (UINT16)sec->tag);
+	h = PS3_MixSlope(h, sec->f_slope);
+	h = PS3_Mix(h, ((UINT64)sec->ps3listcount << 32) | (UINT32)sec->numlights);
+	for (rover = sec->ffloors; rover; rover = rover->next)
+	{
+		if (rover->master->flags & ML_TFERLINE) // its sides take other lines' textures
+			keep = false;
+		h = PS3_Mix(h, ((UINT64)(UINT32)rover->alpha << 32) | (UINT16)rover->master->flags);
+		if (rover->flags & FF_FOG)
+		{
+			h = PS3_Mix(h, (UINT64)(UINT16)rover->master->frontsector->lightlevel);
+			h = PS3_Mix(h, (UINT64)(size_t)rover->master->frontsector->extra_colormap);
+		}
+	}
+	for (i = 0; i < sec->numlights; i++)
+		h = PS3_Mix(h, sec->lightlist[i].lightlevel ? (UINT64)(UINT16)*sec->lightlist[i].lightlevel : 0x10000);
+
+	if (!keep)
+		h = 0;
+	else if (!h)
+		h = 1;
+	if (h != sec->ps3sig)
+		sec->ps3sigchanged = ps3_stamps.view;
+	sec->ps3sig = h;
+	sec->ps3sigview = ps3_stamps.view;
+}
+
+static inline UINT64 PS3_SectorSig(sector_t *sec)
+{
+	if (sec->ps3sigview != ps3_stamps.view)
+		PS3_MakeSectorSig(sec);
+	return sec->ps3sig;
+}
+
+static inline boolean PS3_RoverSides(const ffloor_t *rover, UINT32 unwanted, UINT32 wanted, fixed_t lowcut, fixed_t highcut)
+{
+	return ((UINT32)rover->flags & (wanted|unwanted)) == wanted
+		&& *rover->topheight >= lowcut && *rover->bottomheight <= highcut;
+}
+
+static inline UINT64 PS3_MixMasterSide(UINT64 h, const ffloor_t *rover)
+{
+	const side_t *side = &sides[rover->master->sidenum[0]];
+
+	return PS3_Mix(h, ((UINT64)(UINT32)R_GetTextureNum(side->midtexture) << 32) | (UINT32)side->rowoffset);
+}
+
+// Hash for the seg in gr_curline. fofsides: FOF sides are drawn on it; the stamps do not cover them.
+static UINT64 PS3_SegSig(UINT64 front, UINT64 back, boolean *fofsides)
+{
+	const side_t *side = gr_curline->sidedef;
+	const line_t *line = gr_curline->linedef;
+	UINT64 h = PS3_Mix(PS3_Mix(ps3kept.settings, front), back);
+
+	h = PS3_Mix(h, ((UINT64)(UINT32)side->textureoffset << 32) | (UINT32)side->rowoffset);
+	h = PS3_Mix(h, ((UINT64)(UINT32)side->toptexture << 32) | (UINT32)side->bottomtexture);
+	h = PS3_Mix(h, ((UINT64)(UINT32)side->midtexture << 32) | (UINT32)R_GetTextureNum(side->midtexture));
+	h = PS3_Mix(h, ((UINT64)(UINT32)R_GetTextureNum(side->toptexture) << 32) | (UINT32)R_GetTextureNum(side->bottomtexture));
+	h = PS3_Mix(h, ((UINT64)(UINT16)side->repeatcnt << 32) | ((UINT32)(UINT16)line->flags << 16) | (UINT16)line->special);
+
+	*fofsides = false;
+	// The same choice as the 3d-floors test in PS3_BuildSeg.
+	if (gr_backsector && gr_frontsector->tag != gr_backsector->tag && (gr_backsector->ffloors || gr_frontsector->ffloors))
+	{
+		const fixed_t highcut = min(gr_frontsector->ceilingheight, gr_backsector->ceilingheight);
+		const fixed_t lowcut = max(gr_frontsector->floorheight, gr_backsector->floorheight);
+		const ffloor_t *rover;
+
+		for (rover = gr_backsector->ffloors; rover; rover = rover->next)
+			if (PS3_RoverSides(rover, FF_INVERTSIDES, FF_EXISTS|FF_RENDERSIDES, lowcut, highcut))
+			{
+				h = PS3_MixMasterSide(h, rover);
+				*fofsides = true;
+			}
+		for (rover = gr_frontsector->ffloors; rover; rover = rover->next)
+			if (PS3_RoverSides(rover, 0, FF_EXISTS|FF_RENDERSIDES|FF_ALLSIDES, lowcut, highcut))
+			{
+				h = PS3_MixMasterSide(h, rover);
+				*fofsides = true;
+			}
+	}
+	return h ? h : 1;
+}
+
+// Has nothing changed since the seg's hash was last found right? Saves the reads of its side and line.
+static inline boolean PS3_SegUnchanged(const ps3keptseg_t *k)
+{
+	const UINT32 checked = k->checked;
+
+	return checked && ps3_stamps.side && ps3_stamps.line
+		&& gr_frontsector->ps3sigchanged < checked && (!gr_backsector || gr_backsector->ps3sigchanged < checked)
+		&& ps3kept.settingsview < checked
+		&& (ps3_stamps.sidemax < checked || ps3_stamps.side[gr_curline->sidedef - sides] < checked)
+		&& (ps3_stamps.linemax < checked || ps3_stamps.line[gr_curline->linedef - lines] < checked)
+		&& (!k->animated || ps3_stamps.texanim < checked);
+}
+
+static void PS3_DrawKeptSeg(ps3keptseg_t *k)
+{
+	ps3keptwall_t *w = k->walls;
+	INT32 bound = -2;
+	UINT32 i;
+	FSurfaceInfo Surf;
+
+	memset(&Surf, 0, sizeof (Surf));
+	for (i = 0; i < k->numwalls; i++, w++)
+	{
+		if (w->trans)
+		{
+			Surf.PolyColor.s.alpha = w->alpha;
+			HWR_AddTransparentWall(w->v, &Surf, w->tex, w->blend, w->fogwall, w->light, w->colormap);
+			continue;
+		}
+		if (w->tex != bound)
+		{
+			if (w->tex < 0)
+				HWD.pfnSetTexture(NULL);
+			else
+				HWR_GetTexture(w->tex);
+			bound = w->tex;
+		}
+		HWR_ProjectWall(w->v, &Surf, w->blend, w->light, w->colormap);
+	}
+}
+
+static void PS3_KeepSeg(ps3keptseg_t *k, UINT64 sig, boolean fofsides)
+{
+	const side_t *side = gr_curline->sidedef;
+	const UINT32 num = ps3kept.numnotes;
+
+	if (k->sig == sig && (k->numwalls != num || (num && memcmp(k->walls, ps3kept.notes, num * sizeof (*k->walls)))))
+		PS3_KeptStale("seg", (size_t)(gr_curline - segs));
+	k->sig = 0;
+	if (ps3kept.notebad)
+		return;
+	if (num > k->maxwalls)
+	{
+		UINT32 most = 1;
+
+		while (most < num)
+			most *= 2;
+		k->maxwalls = 0;
+		if (!(k->walls = PS3_KeptAlloc(most * sizeof (*k->walls))))
+			return;
+		k->maxwalls = (UINT8)most;
+	}
+	if (num)
+		M_Memcpy(k->walls, ps3kept.notes, num * sizeof (*k->walls));
+	k->numwalls = (UINT8)num;
+	k->sig = sig;
+	k->checked = fofsides ? 0 : ps3_stamps.view;
+	k->animated = PS3_TextureAnimated(side->toptexture) || PS3_TextureAnimated(side->midtexture)
+		|| PS3_TextureAnimated(side->bottomtexture);
+	ps3kept.segmade++;
+}
+
+// The walls of the seg in gr_curline: drawn as kept, or built and kept.
+void HWR_ProcessSeg(void)
+{
+	ps3keptseg_t *k;
+	UINT64 front, back = 1, sig;
+	boolean fofsides = false, unchanged;
+
+	// Not kept: polyobjects (they move), and sectors that R_FakeFlat stands in for.
+	if (!cv_ps3keep.value || !ps3kept.segs || gr_curline < segs || gr_curline >= segs + numsegs
+		|| gr_frontsector != gr_curline->frontsector || gr_backsector != gr_curline->backsector
+		|| !(front = PS3_SectorSig(gr_frontsector)) || (gr_backsector && !(back = PS3_SectorSig(gr_backsector))))
+	{
+		PS3_BuildSeg();
+		return;
+	}
+
+	k = &ps3kept.segs[gr_curline - segs];
+	gr_sidedef = gr_curline->sidedef;
+	gr_linedef = gr_curline->linedef;
+	unchanged = k->sig && PS3_SegUnchanged(k);
+	if (unchanged && cv_ps3keep.value == 1)
+	{
+		ps3kept.segkept++;
+		PS3_DrawKeptSeg(k);
+		return;
+	}
+	sig = PS3_SegSig(front, back, &fofsides);
+	if (unchanged && k->sig != sig) // Check: a change without its stamp
+		PS3_KeptStale("stamp of seg", (size_t)(gr_curline - segs));
+	if (k->sig == sig)
+	{
+		ps3kept.segkept++;
+		if (cv_ps3keep.value == 1)
+		{
+			k->checked = fofsides ? 0 : ps3_stamps.view;
+			PS3_DrawKeptSeg(k);
+			return;
+		}
+	}
+
+	ps3kept.numnotes = 0;
+	ps3kept.notebad = false;
+	ps3kept.noting = true;
+	PS3_BuildSeg();
+	ps3kept.noting = false;
+	PS3_KeepSeg(k, sig, fofsides);
+}
+#endif
+
 // From PrBoom:
 //
 // e6y: Check whether the player can look beyond this line, rturns true if we can't
@@ -2213,10 +2714,23 @@ static boolean CheckClip(sector_t * afrontsector, sector_t * abacksector)
 	if (afrontsector->f_slope || afrontsector->c_slope || abacksector->f_slope || abacksector->c_slope)
 	{
 		fixed_t v1x, v1y, v2x, v2y; // the seg's vertexes as fixed_t
+#ifdef _PS3
+		if (ps3_segends && gr_curline >= segs && gr_curline < segs + numsegs)
+		{
+			const fixed_t *e = &ps3_segends[(size_t)(gr_curline - segs) * 4];
+			v1x = e[0];
+			v1y = e[1];
+			v2x = e[2];
+			v2y = e[3];
+		}
+		else
+#endif
+		{
 		v1x = FLOAT_TO_FIXED(((polyvertex_t *)gr_curline->pv1)->x);
 		v1y = FLOAT_TO_FIXED(((polyvertex_t *)gr_curline->pv1)->y);
 		v2x = FLOAT_TO_FIXED(((polyvertex_t *)gr_curline->pv2)->x);
 		v2y = FLOAT_TO_FIXED(((polyvertex_t *)gr_curline->pv2)->y);
+		}
 #define SLOPEPARAMS(slope, end1, end2, normalheight) \
 		if (slope) { \
 			end1 = P_GetZAt(slope, v1x, v1y); \
@@ -2296,7 +2810,19 @@ static boolean CheckClip(sector_t * afrontsector, sector_t * abacksector)
 
 // HWR_AddLine
 // Clips the given segment and adds any visible pieces to the line list.
+#ifdef _PS3
+static void PS3_AddLine(seg_t *line, const float *ends);
+
 void HWR_AddLine(seg_t *line)
+{
+	PS3_AddLine(line, NULL);
+}
+
+// ends: the seg's place in ps3kept.ends, or NULL for a polyobject's.
+static void PS3_AddLine(seg_t *line, const float *ends)
+#else
+void HWR_AddLine(seg_t *line)
+#endif
 {
 	angle_t angle1, angle2;
 #ifdef _PS3
@@ -2314,6 +2840,9 @@ void HWR_AddLine(seg_t *line)
 	fixed_t v1x, v1y, v2x, v2y; // the seg's vertexes as fixed_t
 #endif
 #ifdef POLYOBJECTS
+#ifdef _PS3
+	if (!ends)
+#endif
 	if (line->polyseg && !(line->polyseg->flags & POF_RENDERSIDES))
 		return;
 #endif
@@ -2321,10 +2850,20 @@ void HWR_AddLine(seg_t *line)
 	gr_curline = line;
 
 #ifdef _PS3
-	p1x = ((polyvertex_t *)gr_curline->pv1)->x;
-	p1y = ((polyvertex_t *)gr_curline->pv1)->y;
-	p2x = ((polyvertex_t *)gr_curline->pv2)->x;
-	p2y = ((polyvertex_t *)gr_curline->pv2)->y;
+	if (ends)
+	{
+		p1x = ends[0];
+		p1y = ends[1];
+		p2x = ends[2];
+		p2y = ends[3];
+	}
+	else
+	{
+		p1x = ((polyvertex_t *)gr_curline->pv1)->x;
+		p1y = ((polyvertex_t *)gr_curline->pv1)->y;
+		p2x = ((polyvertex_t *)gr_curline->pv2)->x;
+		p2y = ((polyvertex_t *)gr_curline->pv2)->y;
+	}
 
 	// Back sides turned away by more than about 0.1 degree go without a divide.
 	// Nearer to edge-on, the angles below decide.
@@ -2390,6 +2929,9 @@ void HWR_AddLine(seg_t *line)
 #endif
 	else
 	{
+#ifdef _PS3
+		if (!PS3_PlainSector(gr_backsector))
+#endif
 		gr_backsector = R_FakeFlat(gr_backsector, &tempsec, NULL, NULL, true);
 		if (CheckClip(gr_frontsector, gr_backsector))
 		{
@@ -2793,6 +3335,16 @@ void HWR_Subsector(size_t num)
 	}
 
 	//SoM: 4/7/2000: Test to make Boom water work in Hardware mode.
+#ifdef _PS3
+	if (PS3_PlainSector(gr_frontsector))
+	{
+		floorlightlevel = gr_frontsector->floorlightsec == -1
+			? gr_frontsector->lightlevel : sectors[gr_frontsector->floorlightsec].lightlevel;
+		ceilinglightlevel = gr_frontsector->ceilinglightsec == -1
+			? gr_frontsector->lightlevel : sectors[gr_frontsector->ceilinglightsec].lightlevel;
+	}
+	else
+#endif
 	gr_frontsector = R_FakeFlat(gr_frontsector, &tempsec, &floorlightlevel,
 								&ceilinglightlevel, false);
 	//FIXME: Use floorlightlevel and ceilinglightlevel insted of lightlevel.
@@ -2865,11 +3417,11 @@ void HWR_Subsector(size_t num)
 		{
 			sector_t *sec = sub->sector;
 
-			if (sec->ps3lightview != ps3_viewcount)
+			if (sec->ps3lightview != ps3_stamps.view)
 			{
 				const UINT64 sig = PS3_LightListSig(sec);
 
-				sec->ps3lightview = ps3_viewcount;
+				sec->ps3lightview = ps3_stamps.view;
 				if (sec->lightlist && sec->numlights && sec->ps3lightsig == sig)
 					anyMoved = sec->moved = false;
 				else
@@ -2891,6 +3443,10 @@ void HWR_Subsector(size_t num)
 			sub->sector->lightlist = gr_frontsector->lightlist;
 			sub->sector->numlights = gr_frontsector->numlights;
 			sub->sector->moved = gr_frontsector->moved = false;
+#ifdef _PS3
+			sub->sector->ps3listcount++;
+			sub->sector->ps3sigview = 0;
+#endif
 		}
 
 		light = R_GetPlaneLight(gr_frontsector, locFloorHeight, false);
@@ -3168,6 +3724,15 @@ void HWR_Subsector(size_t num)
 
 #ifdef _PS3
 		PS3_Perf_Begin(PS3_PERF_WALLS);
+		if (ps3kept.ends)
+		{
+			const float *e = &ps3kept.ends[(size_t)(line - segs) * 4];
+
+			for (; count > 0; count--, line++, e += 4)
+				if (e[0] != PS3_SEGENDS_POLY)
+					PS3_AddLine(line, e);
+		}
+		else
 #endif
 		while (count--)
 		{
@@ -5715,8 +6280,7 @@ void HWR_RenderFrame(INT32 viewnumber, player_t *player, boolean skybox)
 	}
 	if (a1 < ANGLE_180) // wider: nothing to clip
 		gld_clipper_SafeAddClipRange(PS3_AngleToPseudo(viewangle + a1), PS3_AngleToPseudo(viewangle - a1));
-	if (++ps3_viewcount == 0)
-		ps3_viewcount = 1;
+	PS3_KeptBeginView();
 #else
 	gld_clipper_SafeAddClipRange(viewangle + a1, viewangle - a1);
 #endif
@@ -5746,6 +6310,7 @@ void HWR_RenderFrame(INT32 viewnumber, player_t *player, boolean skybox)
 	PS3_Perf_Begin(PS3_PERF_ADDSPR);
 	PS3_AddPrecipitationNear();
 	PS3_Perf_End(PS3_PERF_ADDSPR);
+	PS3_KeptEndView(skybox);
 	PS3_Perf_End(PS3_PERF_BSP);
 #endif
 
@@ -5918,6 +6483,11 @@ void HWR_Shutdown(void)
 void HWR_AddTransparentWall(FOutVector *wallVerts, FSurfaceInfo *pSurf, INT32 texnum, FBITFIELD blend, boolean fogwall, INT32 lightlevel, extracolormap_t *wallcolormap)
 {
 	static size_t allocedwalls = 0;
+
+#ifdef _PS3
+	if (ps3kept.noting)
+		PS3_NoteWall(true, wallVerts, pSurf, texnum, blend, fogwall, lightlevel, wallcolormap);
+#endif
 
 	// Force realloc if buffer has been freed
 	if (!wallinfo)

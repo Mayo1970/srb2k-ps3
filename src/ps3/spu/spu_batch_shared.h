@@ -9,6 +9,7 @@
 #define SPUBATCH_RESULT_BAD_JOB 1u
 #define SPUBATCH_RESULT_CAPACITY 2u
 #define SPUBATCH_RESULT_INPUT 3u
+#define SPUBATCH_RESULT_CANCELLED 4u
 #define SPUBATCH_RESULT_QUIT_ACK 0xffffffffu
 #define SPUBATCH_KEY_INVALID_VERTS 0x8000u
 
@@ -28,26 +29,35 @@ typedef struct {
     uint16_t bits;
 } spubatch_key_t;
 
+#define SPUBATCH_STATE_OPEN 0u
+#define SPUBATCH_STATE_FINAL 1u
+#define SPUBATCH_STATE_CANCEL 2u
+
+/* The PPE raises these counts while it collects polygons. The SPU reads all four words in one
+ * 16-byte DMA, so it sees them together. */
+typedef struct __attribute__((aligned(16))) {
+    uint32_t seq;
+    uint32_t num_verts;
+    uint32_t num_polys;
+    uint32_t state;
+} spubatch_progress_t;
+
 typedef struct __attribute__((aligned(128))) {
     uint64_t keys_ea;
-    uint32_t num_polys;
-    uint32_t pad0;
     uint64_t verts_ea;
-    uint32_t num_verts;
-    uint32_t pad1;
     uint64_t out_ea;
-    uint32_t out_cap;
-    uint32_t out_io_off;
     uint64_t rec_ea;
-    uint32_t rec_cap;
-    uint32_t initial_color;
     uint64_t order_ea;
     uint64_t status_ea;
+    uint64_t progress_ea;
+    uint32_t out_cap;
+    uint32_t out_io_off;
+    uint32_t rec_cap;
+    uint32_t initial_color;
     uint32_t flag_modulated;
     uint32_t max_draw_verts;
     uint32_t seq;
-    uint32_t pad2;
-    uint8_t reserved[32];
+    uint8_t reserved[44];
 } spubatch_job_t;
 
 typedef struct {
@@ -72,6 +82,7 @@ typedef struct __attribute__((aligned(128))) {
 } spubatch_status_t;
 
 typedef char spubatch_key_size_check[(sizeof(spubatch_key_t) == 48) ? 1 : -1];
+typedef char spubatch_progress_size_check[(sizeof(spubatch_progress_t) == 16) ? 1 : -1];
 typedef char spubatch_job_size_check[(sizeof(spubatch_job_t) == 128) ? 1 : -1];
 typedef char spubatch_record_size_check[(sizeof(spubatch_record_t) == 32) ? 1 : -1];
 typedef char spubatch_status_size_check[(sizeof(spubatch_status_t) == 128) ? 1 : -1];
