@@ -43,7 +43,12 @@ typedef struct
 //
 // GLOBAL VARIABLES
 //
+#ifdef _PS3
+// The on-screen keyboard posts a whole chat line at once, two events per character. Must be a power of 2.
+#define MAXEVENTS 512
+#else
 #define MAXEVENTS 128
+#endif
 
 extern event_t events[MAXEVENTS];
 extern INT32 eventhead, eventtail;

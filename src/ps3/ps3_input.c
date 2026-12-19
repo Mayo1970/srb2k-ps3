@@ -6,13 +6,17 @@
 #include <io/pad.h>
 
 #include "../doomdef.h"
+#include "../console.h"
 #include "../d_event.h"
 #include "../d_main.h"
 #include "../d_netcmd.h"
+#include "../doomstat.h"
 #include "../g_input.h"
+#include "../hu_stuff.h"
 #include "../i_joy.h"
 #include "../i_system.h"
 #include "../keys.h"
+#include "../m_menu.h"
 #include "ps3_input.h"
 #include "ps3_osk.h"
 
@@ -28,6 +32,7 @@ typedef struct
 	UINT8 hats[PS3_HAT_COUNT];
 	INT32 axes[2][2];
 	UINT8 console_combo;
+	UINT8 chat_combo;
 } ps3_player_state_t;
 
 static padData pad_cache[PS3_PAD_COUNT];
@@ -137,6 +142,7 @@ static void PS3_ReleasePlayer(INT32 player)
 	memset(state->hats, 0, sizeof(state->hats));
 	memset(state->axes, 0, sizeof(state->axes));
 	state->console_combo = 0;
+	state->chat_combo = 0;
 }
 
 static INT32 PS3_ButtonState(const padData *data, INT32 button)
@@ -186,6 +192,7 @@ static void PS3_UpdatePlayer(INT32 player, INT32 port, const padData *data)
 	INT32 i;
 	INT32 scale;
 	boolean gamepad_style;
+	boolean chat_combo, open_chat;
 	consvar_t *scale_var[PS3_PLAYER_COUNT] = {&cv_joyscale, &cv_joyscale2, &cv_joyscale3, &cv_joyscale4};
 	JoyType_t *joy_type[PS3_PLAYER_COUNT] = {&Joystick, &Joystick2, &Joystick3, &Joystick4};
 
@@ -234,11 +241,27 @@ static void PS3_UpdatePlayer(INT32 player, INT32 port, const padData *data)
 		state->console_combo = (UINT8)console_combo;
 	}
 
+	// The talk key is a plain letter by default, so never send it to a menu, the console or an open chat.
+	chat_combo = player == 0 && buttons[7] && buttons[8];
+	open_chat = chat_combo && !state->chat_combo
+		&& netgame && !menuactive && !chat_on && !CON_Ready();
+	state->chat_combo = (UINT8)chat_combo;
+	if (open_chat)
+	{
+		if (state->buttons[7])
+			PS3_PostKey(ev_keyup, button_keys[player] + 7);
+		if (state->buttons[8])
+			PS3_PostKey(ev_keyup, button_keys[player] + 8);
+		PS3_PostKey(ev_keydown, gamecontrol[gc_talkkey][0]);
+		PS3_PostKey(ev_keyup, gamecontrol[gc_talkkey][0]);
+	}
+
 	for (i = 0; i < PS3_BUTTON_COUNT; i++)
 	{
 		boolean console_combo_button = player == 0 && (i == 3 || i == 4)
 			&& buttons[3] && buttons[4];
-		if (buttons[i] != state->buttons[i] && !console_combo_button)
+		boolean chat_combo_button = open_chat && (i == 7 || i == 8);
+		if (buttons[i] != state->buttons[i] && !console_combo_button && !chat_combo_button)
 			PS3_PostKey(buttons[i] ? ev_keydown : ev_keyup, button_keys[player] + i);
 		state->buttons[i] = (UINT8)buttons[i];
 	}
