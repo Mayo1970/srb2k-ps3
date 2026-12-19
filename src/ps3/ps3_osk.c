@@ -145,9 +145,16 @@ boolean PS3_OSK_Open(ps3_osk_mode_t mode, const char *title,
 {
 	oskParam parameters;
 	oskInputFieldInfo input;
+	s32 layout_result, initial_result, device_result, dimmer_result, load_result;
+	char message[128];
 
 	if (!osk_container_valid || osk_state != ps3_osk_idle)
+	{
+		snprintf(message, sizeof(message), "[osk] refused: container=%d state=%d",
+			(int)osk_container_valid, (int)osk_state);
+		ps3_log(message);
 		return false;
+	}
 	if (max_length < 1)
 		max_length = 1;
 	if (max_length > PS3_OSK_TEXT_MAX - 1)
@@ -169,13 +176,19 @@ boolean PS3_OSK_Open(ps3_osk_mode_t mode, const char *title,
 	parameters.firstViewPanel = OSK_PANEL_TYPE_ALPHABET;
 	parameters.prohibitFlags = OSK_PROHIBIT_RETURN;
 
-	if (oskSetKeyLayoutOption(OSK_FULLKEY_PANEL) != 0
-	 || oskSetInitialKeyLayout(OSK_INITIAL_FULLKEY_PANEL) != 0
-	 || oskSetInitialInputDevice(OSK_DEVICE_PAD) != 0
-	 || oskDisableDimmer() != 0)
-		return false;
+	// These are only preferences: a failure here must not stop the OSK from opening.
+	layout_result = oskSetKeyLayoutOption(OSK_FULLKEY_PANEL);
+	initial_result = oskSetInitialKeyLayout(OSK_INITIAL_FULLKEY_PANEL);
+	device_result = oskSetInitialInputDevice(OSK_DEVICE_PAD);
+	dimmer_result = oskDisableDimmer();
+	load_result = oskLoadAsync(osk_container, &parameters, &input);
 
-	if (oskLoadAsync(osk_container, &parameters, &input) != 0)
+	snprintf(message, sizeof(message),
+		"[osk] open: layout=%08x initial=%08x device=%08x dimmer=%08x load=%08x",
+		(unsigned)layout_result, (unsigned)initial_result, (unsigned)device_result,
+		(unsigned)dimmer_result, (unsigned)load_result);
+	ps3_log(message);
+	if (load_result != 0)
 		return false;
 
 	osk_mode = mode;

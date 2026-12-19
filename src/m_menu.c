@@ -403,6 +403,7 @@ static void M_HandleImageDef(INT32 choice);
 static void M_HandleLevelStats(INT32 choice);
 #ifndef NONET
 static void M_HandleConnectIP(INT32 choice);
+static char setupm_ip[28];
 #endif
 static void M_HandleSetupMultiPlayer(INT32 choice);
 static void M_HandleVideoMode(INT32 choice);
@@ -2773,6 +2774,12 @@ boolean M_Responder(event_t *ev)
 	// Handle menuitems which need a specific key handling
 	if (routine && (currentMenu->menuitems[itemOn].status & IT_TYPE) == IT_KEYHANDLER)
 	{
+#if defined (_PS3) && !defined (NONET)
+		// The OSK types its result back and ends with KEY_ENTER, which connects.
+		if (routine == M_HandleConnectIP && ev->type == ev_keydown && ev->data1 == KEY_JOY1
+			&& PS3_OSK_Open(PS3_OSK_MENU, "Server address", setupm_ip, sizeof (setupm_ip) - 1))
+			return true;
+#endif
 		if (shiftdown && ch >= 32 && ch <= 127)
 			ch = shiftxform[ch];
 		routine(ch);
@@ -9319,7 +9326,6 @@ static void M_StartServerMenu(INT32 choice)
 // CONNECT VIA IP
 // ==============
 
-static char setupm_ip[28];
 #endif
 static UINT8 setupm_pselect = 1;
 
