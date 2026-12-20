@@ -71,6 +71,7 @@
 #include "m_misc.h" // M_MapNumber
 #ifdef _PS3
 #include "ps3/ps3_platform.h"
+#include "ps3/ps3_md5cache.h"
 #include "ps3/ps3_perf.h"
 #endif
 
@@ -302,6 +303,13 @@ static inline INT32 W_MakeFileMD5(const char *filename, void *resblock)
 	memset(resblock, 0x00, 16);
 #else
 	FILE *fhandle;
+#ifdef _PS3
+	ps3_filestamp_t stamp;
+	const boolean stamped = PS3_MD5Cache_Stamp(filename, &stamp);
+
+	if (stamped && PS3_MD5Cache_Find(filename, &stamp, resblock))
+		return 0;
+#endif
 
 	if ((fhandle = fopen(filename, "rb")) != NULL)
 	{
@@ -318,6 +326,10 @@ static inline INT32 W_MakeFileMD5(const char *filename, void *resblock)
 		CONS_Debug(DBG_SETUP, "MD5 calc for %s took %f seconds\n",
 			filename, (float)(I_GetTime() - t)/NEWTICRATE);
 		fclose(fhandle);
+#ifdef _PS3
+		if (stamped)
+			PS3_MD5Cache_Store(filename, &stamp, resblock);
+#endif
 		return 0;
 	}
 #endif
@@ -1879,6 +1891,13 @@ void W_VerifyFileMD5(UINT16 wadfilenum, const char *matchmd5)
 		if (ix & 1) realmd5[ix>>1] = (UINT8)(realmd5[ix>>1]+n);
 		else realmd5[ix>>1] = (UINT8)(n<<4);
 	}
+
+#ifdef _PS3
+	// The cached sum can be stale or damaged: hash the file again before the fatal error.
+	if (memcmp(realmd5, wadfiles[wadfilenum]->md5sum, 16)
+		&& PS3_MD5Cache_Drop(wadfiles[wadfilenum]->filename))
+		W_MakeFileMD5(wadfiles[wadfilenum]->filename, wadfiles[wadfilenum]->md5sum);
+#endif
 
 	if (memcmp(realmd5, wadfiles[wadfilenum]->md5sum, 16))
 	{

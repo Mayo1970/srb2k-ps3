@@ -473,6 +473,46 @@ static void md2_loadBlendTexture(md2_t *model)
 // Don't spam the console, or the OS with fopen requests!
 static boolean nomd2s = false;
 
+#ifdef _PS3
+// The lines of mdls.dat, kept by HWR_InitMD2: each sprite and skin used to open the file again.
+typedef struct
+{
+	char name[20], filename[32];
+	float scale, offset;
+} ps3mdl_t;
+
+static ps3mdl_t *ps3_mdls = NULL;
+static size_t ps3_nummdls = 0, ps3_maxmdls = 0;
+
+static void PS3_KeepMdl(const char *name, const char *filename, float scale, float offset)
+{
+	ps3mdl_t *mdl;
+
+	if (ps3_nummdls == ps3_maxmdls)
+	{
+		ps3_maxmdls += 128;
+		ps3_mdls = realloc(ps3_mdls, ps3_maxmdls * sizeof (*ps3_mdls));
+		if (!ps3_mdls)
+			I_Error("HWR_InitMD2: No more free memory\n");
+	}
+	mdl = &ps3_mdls[ps3_nummdls++];
+	strcpy(mdl->name, name);
+	strcpy(mdl->filename, filename);
+	mdl->scale = scale;
+	mdl->offset = offset;
+}
+
+static const ps3mdl_t *PS3_FindMdl(const char *name)
+{
+	size_t i;
+
+	for (i = 0; i < ps3_nummdls; i++)
+		if (stricmp(ps3_mdls[i].name, name) == 0)
+			return &ps3_mdls[i];
+	return NULL;
+}
+#endif
+
 void HWR_InitMD2(void)
 {
 	size_t i;
@@ -482,6 +522,9 @@ void HWR_InitMD2(void)
 	float scale, offset;
 
 	CONS_Printf("InitMD2()...\n");
+#ifdef _PS3
+	ps3_nummdls = 0;
+#endif
 	for (s = 0; s < MAXSKINS; s++)
 	{
 		md2_playermodels[s].scale = -1.0f;
@@ -517,6 +560,9 @@ void HWR_InitMD2(void)
 	}
 	while (fscanf(f, "%19s %31s %f %f", name, filename, &scale, &offset) == 4)
 	{
+#ifdef _PS3
+		PS3_KeepMdl(name, filename, scale, offset);
+#endif
 		/*if (stricmp(name, "PLAY") == 0)
 		{
 			CONS_Printf("MD2 for sprite PLAY detected in mdls.dat, use a player skin instead!\n");
@@ -564,6 +610,24 @@ md2found:
 
 void HWR_AddPlayerMD2(int skin) // For MD2's that were added after startup
 {
+#ifdef _PS3
+	const ps3mdl_t *mdl;
+
+	if (nomd2s)
+		return;
+
+	CONS_Printf("AddPlayerMD2()...\n");
+
+	mdl = PS3_FindMdl(skins[skin].name);
+	md2_playermodels[skin].notfound = !mdl;
+	if (mdl)
+	{
+		md2_playermodels[skin].skin = skin;
+		md2_playermodels[skin].scale = mdl->scale;
+		md2_playermodels[skin].offset = mdl->offset;
+		strcpy(md2_playermodels[skin].filename, mdl->filename);
+	}
+#else
 	FILE *f;
 	char name[20], filename[32];
 	float scale, offset;
@@ -606,11 +670,27 @@ void HWR_AddPlayerMD2(int skin) // For MD2's that were added after startup
 	md2_playermodels[skin].notfound = true;
 playermd2found:
 	fclose(f);
+#endif
 }
 
 
 void HWR_AddSpriteMD2(size_t spritenum) // For MD2s that were added after startup
 {
+#ifdef _PS3
+	const ps3mdl_t *mdl;
+
+	if (nomd2s || spritenum == SPR_PLAY)
+		return;
+
+	mdl = PS3_FindMdl(sprnames[spritenum]);
+	md2_models[spritenum].notfound = !mdl;
+	if (mdl)
+	{
+		md2_models[spritenum].scale = mdl->scale;
+		md2_models[spritenum].offset = mdl->offset;
+		strcpy(md2_models[spritenum].filename, mdl->filename);
+	}
+#else
 	FILE *f;
 	// name[18] is used to check for names in the mdls.dat file that match with sprites or player skins
 	// sprite names are always 4 characters long, and names is for player skins can be up to 19 characters long
@@ -655,6 +735,7 @@ void HWR_AddSpriteMD2(size_t spritenum) // For MD2s that were added after startu
 	md2_models[spritenum].notfound = true;
 spritemd2found:
 	fclose(f);
+#endif
 }
 
 // Define for getting accurate color brightness readings according to how the human eye sees them.
