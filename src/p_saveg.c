@@ -511,10 +511,10 @@ static void P_NetArchiveWorld(void)
 	if (W_IsLumpWad(lastloadedmaplumpnum)) // welp it's a map wad in a pk3
 	{ // HACK: Open wad file rather quickly so we can get the data from the relevant lumps
 		UINT8 *wadData = W_CacheLumpNum(lastloadedmaplumpnum, PU_STATIC);
-		filelump_t *fileinfo = (filelump_t *)(wadData + ((wadinfo_t *)wadData)->infotableofs);
+		filelump_t *fileinfo = (filelump_t *)(wadData + LONG(((wadinfo_t *)wadData)->infotableofs));
 #define retrieve_mapdata(d, f)\
-		d = Z_Malloc((f)->size, PU_CACHE, NULL); \
-		M_Memcpy(d, wadData + (f)->filepos, (f)->size)
+		d = Z_Malloc(LONG((f)->size), PU_CACHE, NULL); \
+		M_Memcpy(d, wadData + LONG((f)->filepos), LONG((f)->size))
 		retrieve_mapdata(ms, fileinfo + ML_SECTORS);
 		retrieve_mapdata(mld, fileinfo + ML_LINEDEFS);
 		retrieve_mapdata(msd, fileinfo + ML_SIDEDEFS);

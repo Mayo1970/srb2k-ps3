@@ -2480,9 +2480,9 @@ void P_LoadThingsOnly(void)
 	if (W_IsLumpWad(lastloadedmaplumpnum)) // welp it's a map wad in a pk3
 	{ // HACK: Open wad file rather quickly so we can use the things lump
 		UINT8 *wadData = W_CacheLumpNum(lastloadedmaplumpnum, PU_STATIC);
-		filelump_t *fileinfo = (filelump_t *)(wadData + ((wadinfo_t *)wadData)->infotableofs);
+		filelump_t *fileinfo = (filelump_t *)(wadData + LONG(((wadinfo_t *)wadData)->infotableofs));
 		fileinfo += ML_THINGS; // we only need the THINGS lump
-		P_PrepareRawThings(wadData + fileinfo->filepos, fileinfo->size);
+		P_PrepareRawThings(wadData + LONG(fileinfo->filepos), LONG(fileinfo->size));
 		Z_Free(wadData); // we're done with this now
 	}
 	else // phew it's just a WAD
@@ -3075,8 +3075,8 @@ boolean P_SetupLevel(boolean skipprecip)
 		// Remember that we're assuming that the WAD will have a specific set of lumps in a specific order.
 		UINT8 *wadData = W_CacheLumpNum(lastloadedmaplumpnum, PU_STATIC);
 		//filelump_t *fileinfo = wadData + ((wadinfo_t *)wadData)->infotableofs;
-		filelump_t *fileinfo = (filelump_t *)(wadData + ((wadinfo_t *)wadData)->infotableofs);
-		UINT32 numlumps = ((wadinfo_t *)wadData)->numlumps;
+		filelump_t *fileinfo = (filelump_t *)(wadData + LONG(((wadinfo_t *)wadData)->infotableofs));
+		UINT32 numlumps = LONG(((wadinfo_t *)wadData)->numlumps);
 
 		if (numlumps < ML_REJECT) // at least 9 lumps should be in the wad for a map to be loaded
 		{
@@ -3086,23 +3086,23 @@ boolean P_SetupLevel(boolean skipprecip)
 		if (numlumps > ML_BLOCKMAP) // enough room for a BLOCKMAP lump at least
 		{
 			loadedbm = P_LoadRawBlockMap(
-							wadData + (fileinfo + ML_BLOCKMAP)->filepos,
-							(fileinfo + ML_BLOCKMAP)->size,
+							wadData + LONG((fileinfo + ML_BLOCKMAP)->filepos),
+							LONG((fileinfo + ML_BLOCKMAP)->size),
 							(fileinfo + ML_BLOCKMAP)->name);
 		}
-		P_LoadRawVertexes(wadData + (fileinfo + ML_VERTEXES)->filepos, (fileinfo + ML_VERTEXES)->size);
-		P_LoadRawSectors(wadData + (fileinfo + ML_SECTORS)->filepos, (fileinfo + ML_SECTORS)->size);
-		P_LoadRawSideDefs((fileinfo + ML_SIDEDEFS)->size);
-		P_LoadRawLineDefs(wadData + (fileinfo + ML_LINEDEFS)->filepos, (fileinfo + ML_LINEDEFS)->size);
-		P_LoadRawSideDefs2(wadData + (fileinfo + ML_SIDEDEFS)->filepos);
-		P_LoadRawSubsectors(wadData + (fileinfo + ML_SSECTORS)->filepos, (fileinfo + ML_SSECTORS)->size);
-		P_LoadRawNodes(wadData + (fileinfo + ML_NODES)->filepos, (fileinfo + ML_NODES)->size);
-		P_LoadRawSegs(wadData + (fileinfo + ML_SEGS)->filepos, (fileinfo + ML_SEGS)->size);
+		P_LoadRawVertexes(wadData + LONG((fileinfo + ML_VERTEXES)->filepos), LONG((fileinfo + ML_VERTEXES)->size));
+		P_LoadRawSectors(wadData + LONG((fileinfo + ML_SECTORS)->filepos), LONG((fileinfo + ML_SECTORS)->size));
+		P_LoadRawSideDefs(LONG((fileinfo + ML_SIDEDEFS)->size));
+		P_LoadRawLineDefs(wadData + LONG((fileinfo + ML_LINEDEFS)->filepos), LONG((fileinfo + ML_LINEDEFS)->size));
+		P_LoadRawSideDefs2(wadData + LONG((fileinfo + ML_SIDEDEFS)->filepos));
+		P_LoadRawSubsectors(wadData + LONG((fileinfo + ML_SSECTORS)->filepos), LONG((fileinfo + ML_SSECTORS)->size));
+		P_LoadRawNodes(wadData + LONG((fileinfo + ML_NODES)->filepos), LONG((fileinfo + ML_NODES)->size));
+		P_LoadRawSegs(wadData + LONG((fileinfo + ML_SEGS)->filepos), LONG((fileinfo + ML_SEGS)->size));
 		if (numlumps > ML_REJECT) // enough room for a REJECT lump at least
 		{
 			P_LoadRawReject(
-					wadData + (fileinfo + ML_REJECT)->filepos,
-					(fileinfo + ML_REJECT)->size,
+					wadData + LONG((fileinfo + ML_REJECT)->filepos),
+					LONG((fileinfo + ML_REJECT)->size),
 					(fileinfo + ML_REJECT)->name);
 		}
 		else
@@ -3124,7 +3124,7 @@ boolean P_SetupLevel(boolean skipprecip)
 			skyboxmo[i] = NULL;
 		P_MapStart();
 
-		P_PrepareRawThings(wadData + (fileinfo + ML_THINGS)->filepos, (fileinfo + ML_THINGS)->size);
+		P_PrepareRawThings(wadData + LONG((fileinfo + ML_THINGS)->filepos), LONG((fileinfo + ML_THINGS)->size));
 		Z_Free(wadData);
 	}
 	else
