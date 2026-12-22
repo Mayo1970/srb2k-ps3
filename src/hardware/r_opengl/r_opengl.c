@@ -120,6 +120,15 @@ static GLuint startScreenWipe = 0;
 static GLuint endScreenWipe = 0;
 static GLuint finalScreenTexture = 0;
 
+#ifdef _PS3
+// The RSX samples any texture size; a 2048x2048 copy of a 720p screen wastes 12.5 MB of VRAM.
+#define SCREENTEX_W(texsize) ((void)(texsize), screen_width)
+#define SCREENTEX_H(texsize) ((void)(texsize), screen_height)
+#else
+#define SCREENTEX_W(texsize) (texsize)
+#define SCREENTEX_H(texsize) (texsize)
+#endif
+
 // shortcut for ((float)1/i)
 static const GLfloat byte2float[256] = {
 	0.000000f, 0.003922f, 0.007843f, 0.011765f, 0.015686f, 0.019608f, 0.023529f, 0.027451f,
@@ -3962,8 +3971,8 @@ EXPORT void HWRAPI(PostImgRedraw) (float points[SCREENVERTS][SCREENVERTS][2])
 		texsize = 512;
 
 	// X/Y stretch fix for all resolutions(!)
-	xfix = (float)(texsize)/((float)((screen_width)/(float)(SCREENVERTS-1)));
-	yfix = (float)(texsize)/((float)((screen_height)/(float)(SCREENVERTS-1)));
+	xfix = (float)(SCREENTEX_W(texsize))/((float)((screen_width)/(float)(SCREENVERTS-1)));
+	yfix = (float)(SCREENTEX_H(texsize))/((float)((screen_height)/(float)(SCREENVERTS-1)));
 
 	pglDisable(GL_DEPTH_TEST);
 	pglDisable(GL_BLEND);
@@ -4067,10 +4076,10 @@ EXPORT void HWRAPI(StartScreenWipe) (void)
 		pglTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
 		Clamp2D(GL_TEXTURE_WRAP_S);
 		Clamp2D(GL_TEXTURE_WRAP_T);
-		pglCopyTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, 0, 0, texsize, texsize, 0);
+		pglCopyTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, 0, 0, SCREENTEX_W(texsize), SCREENTEX_H(texsize), 0);
 	}
 	else
-		pglCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, texsize, texsize);
+		pglCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, SCREENTEX_W(texsize), SCREENTEX_H(texsize));
 #ifdef _PS3
 	ps3gl_ReadBuffer(GL_BACK);
 #endif
@@ -4101,10 +4110,10 @@ EXPORT void HWRAPI(EndScreenWipe)(void)
 		pglTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
 		Clamp2D(GL_TEXTURE_WRAP_S);
 		Clamp2D(GL_TEXTURE_WRAP_T);
-		pglCopyTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, 0, 0, texsize, texsize, 0);
+		pglCopyTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, 0, 0, SCREENTEX_W(texsize), SCREENTEX_H(texsize), 0);
 	}
 	else
-		pglCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, texsize, texsize);
+		pglCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, SCREENTEX_W(texsize), SCREENTEX_H(texsize));
 
 	tex_downloaded = endScreenWipe;
 }
@@ -4130,8 +4139,8 @@ EXPORT void HWRAPI(DrawIntermissionBG)(void)
 	if(screen_width <= 512)
 		texsize = 512;
 
-	xfix = 1/((float)(texsize)/((float)((screen_width))));
-	yfix = 1/((float)(texsize)/((float)((screen_height))));
+	xfix = 1/((float)(SCREENTEX_W(texsize))/((float)((screen_width))));
+	yfix = 1/((float)(SCREENTEX_H(texsize))/((float)((screen_height))));
 
 	fix[0] = 0.0f;
 	fix[1] = 0.0f;
@@ -4184,8 +4193,8 @@ EXPORT void HWRAPI(DoScreenWipe)(void)
 	if(screen_width <= 512)
 		texsize = 512;
 
-	xfix = 1/((float)(texsize)/((float)((screen_width))));
-	yfix = 1/((float)(texsize)/((float)((screen_height))));
+	xfix = 1/((float)(SCREENTEX_W(texsize))/((float)((screen_width))));
+	yfix = 1/((float)(SCREENTEX_H(texsize))/((float)((screen_height))));
 
 	fix[0] = 0.0f;
 	fix[1] = 0.0f;
@@ -4261,10 +4270,10 @@ EXPORT void HWRAPI(MakeScreenTexture) (void)
 		pglTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
 		Clamp2D(GL_TEXTURE_WRAP_S);
 		Clamp2D(GL_TEXTURE_WRAP_T);
-		pglCopyTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, 0, 0, texsize, texsize, 0);
+		pglCopyTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, 0, 0, SCREENTEX_W(texsize), SCREENTEX_H(texsize), 0);
 	}
 	else
-		pglCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, texsize, texsize);
+		pglCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, SCREENTEX_W(texsize), SCREENTEX_H(texsize));
 
 	tex_downloaded = screentexture;
 }
@@ -4291,10 +4300,10 @@ EXPORT void HWRAPI(MakeScreenFinalTexture) (void)
 		pglTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
 		Clamp2D(GL_TEXTURE_WRAP_S);
 		Clamp2D(GL_TEXTURE_WRAP_T);
-		pglCopyTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, 0, 0, texsize, texsize, 0);
+		pglCopyTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, 0, 0, SCREENTEX_W(texsize), SCREENTEX_H(texsize), 0);
 	}
 	else
-		pglCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, texsize, texsize);
+		pglCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, SCREENTEX_W(texsize), SCREENTEX_H(texsize));
 
 	tex_downloaded = finalScreenTexture;
 }
@@ -4315,8 +4324,8 @@ EXPORT void HWRAPI(DrawScreenFinalTexture)(int width, int height)
 	if(screen_width <= 512)
 		texsize = 512;
 
-	xfix = 1/((float)(texsize)/((float)((screen_width))));
-	yfix = 1/((float)(texsize)/((float)((screen_height))));
+	xfix = 1/((float)(SCREENTEX_W(texsize))/((float)((screen_width))));
+	yfix = 1/((float)(SCREENTEX_H(texsize))/((float)((screen_height))));
 
 	origaspect = (float)screen_width / screen_height;
 	newaspect = (float)width / height;
