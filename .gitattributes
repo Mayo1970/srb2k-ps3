@@ -1,18 +1,4 @@
-# Windows EOL
-*.cs -crlf -whitespace
-*.mk -crlf -whitespace
-*.bat -crlf -whitespace
-*.dev -crlf -whitespace
-*.dsp -crlf -whitespace
-*.dsw -crlf -whitespace
-*.sln -crlf -whitespace
-*.resx -crlf -whitespace
-*.vcproj -crlf -whitespace
-*.csproj* -crlf -whitespace
-*.vcxproj* -crlf -whitespace
-*.manifest -crlf -whitespace
-# Patches
-/tools/SDL-1.2.14-gc/SDL-1.2.14-gc.patch -whitespace
-#Appveyor
-/appveyor.yml -crlf -whitespace
-# Other
+# The build runs in a Linux container, so these files need LF on Windows too.
+Makefile text eol=lf
+*.sh text eol=lf
+*.py text eol=lf

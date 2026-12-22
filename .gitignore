@@ -10,8 +10,8 @@
 EBOOT.BIN
 PARAM.SFO
 build/
-objs/
-bin/
+build_dbg/
+build_prof/
 
 # PS3 game data / assets
 *.kart

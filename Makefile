@@ -44,11 +44,7 @@ TITLE := SRB2Kart
 TITLE_ID := KARTPS300
 CONTENT_ID := UP0001-$(TITLE_ID)_00-0000000000000000
 
-ifneq ($(wildcard ps3/ICON0.PNG),)
-  ICON0 := ps3/ICON0.PNG
-else
-  ICON0 := $(PS3DEV)/bin/ICON0.PNG
-endif
+ICON0 := ICON0.PNG
 
 BASE_CFLAGS := -O2 -Wall -mno-altivec -fsigned-char -ffp-contract=off
 CPPFLAGS := -D_PS3 -DUNIXCOMMON -DHWRENDER -DNO_IPV6 -DHAVE_BLUA -DHAVE_PNG \
@@ -91,11 +87,10 @@ PS3_OGG_SOURCES := \
   src/ps3/thirdparty/libvorbis-1.3.7/lib/lpc.c \
   src/ps3/thirdparty/libvorbis-1.3.7/lib/lsp.c \
   src/ps3/thirdparty/libvorbis-1.3.7/lib/psy.c
-EXCLUDED_SRCS := src/discord.c src/stun.c src/i_addrinfo.c src/strcasestr.c src/r_draw8.c \
+EXCLUDED_SRCS := src/i_addrinfo.c src/strcasestr.c src/r_draw8.c \
   src/r_draw16.c src/t_facon.c src/t_fsin.c src/t_ftan.c src/t_tan2a.c
-# OpenGL renderer on ps3gl; hw3sound.c is the unused 3D sound driver.
-HW_SOURCES := $(filter-out src/hardware/hw3sound.c,$(wildcard src/hardware/*.c)) \
-  src/hardware/r_opengl/r_opengl.c
+# OpenGL renderer on ps3gl.
+HW_SOURCES := $(wildcard src/hardware/*.c) src/hardware/r_opengl/r_opengl.c
 SOURCES := $(filter-out $(EXCLUDED_SRCS),$(wildcard src/*.c)) $(HW_SOURCES) \
   $(wildcard src/blua/*.c) $(wildcard src/ps3/*.c) \
   $(wildcard src/ps3/gl/*.c) $(wildcard src/ps3/thirdparty/*.c) \
