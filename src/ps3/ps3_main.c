@@ -9,6 +9,7 @@
 #include "../d_main.h"
 #include "../i_system.h"
 #include "../m_argv.h"
+#include "ps3_addons.h"
 #include "ps3_mem.h"
 #include "ps3_input.h"
 #include "ps3_osk.h"
@@ -134,6 +135,7 @@ int main(int argc, char **argv)
 	I_StartupSystem();
 	ps3_log("boot: system startup complete");
 	D_SRB2Main();
+	PS3_Addons_BootDone();
 #ifdef PS3_DEBUG
 	ps3_log("trace: D_SRB2Loop");
 #endif

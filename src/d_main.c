@@ -69,6 +69,7 @@ int	snprintf(char *str, size_t n, const char *fmt, ...);
 #include "d_netfil.h"
 #ifdef _PS3
 #include "ps3/ps3_platform.h"
+#include "ps3/ps3_addons.h"
 #include "ps3/ps3_perf.h"
 #endif
 #include "m_cheat.h"
@@ -1381,8 +1382,21 @@ void D_SRB2Main(void)
 		}
 	}
 
+#ifdef _PS3
+	PS3_Addons_BootBegin();
+	for (i = 0; i < (INT32)PS3_Addons_Count(); i++)
+	{
+		// Leave out missing files: W_OpenWadFile would search every folder for each one.
+		if (numwadfiles + i < MAX_WADFILES && FIL_ReadFileOK(PS3_Addons_Path(i)))
+			D_AddFile(PS3_Addons_Path(i), startuppwads);
+	}
+	// Not CONS_Error: it waits for ENTER, which a pad cannot send here.
+	if (!W_InitMultipleFiles(startuppwads, true))
+		CONS_Alert(CONS_WARNING, "A saved addon could not be loaded.\n");
+#else
 	if (!W_InitMultipleFiles(startuppwads, true))
 		CONS_Error("A PWAD file was not found or not valid.\nCheck the log to see which ones.\n");
+#endif
 	D_CleanFile(startuppwads);
 
 	//

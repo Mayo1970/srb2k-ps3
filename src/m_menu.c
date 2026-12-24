@@ -64,6 +64,7 @@
 
 #ifdef _PS3
 #include "ps3/ps3_osk.h"
+#include "ps3/ps3_addons.h"
 #endif
 
 #include "i_joy.h" // for joystick menu controls
@@ -4953,6 +4954,72 @@ static char *M_AddonsHeaderPath(void)
 
 static boolean prevmajormods = false;
 
+#ifdef _PS3
+static char addonpending[1024]; // path given to addfile, saved in the list once it has loaded
+
+static const char *M_AddonPath(size_t i)
+{
+	static char path[1024];
+	snprintf(path, sizeof path, "%s%s", menupath, dirmenu[i]+DIR_STRING);
+	return path;
+}
+
+// The base game's files are always loaded, so they cannot be turned off.
+static boolean M_AddonIsGameFile(const char *path)
+{
+	static const char *const names[] = {"gfx.kart", "textures.kart", "chars.kart",
+		"maps.kart", "patch.kart", "sounds.kart", "music.kart"};
+	const size_t rootlen = strlen(srb2path);
+	size_t i;
+
+	if (strncmp(path, srb2path, rootlen) || path[rootlen] != '/')
+		return false;
+	for (i = 0; i < sizeof names / sizeof names[0]; i++)
+		if (!strcmp(path + rootlen + 1, names[i]))
+			return true;
+	return false;
+}
+
+static void M_AddonToggle(size_t i)
+{
+	const char *path = M_AddonPath(i);
+	const char *name = dirmenu[i]+DIR_STRING;
+	const char *result;
+	boolean on;
+
+	if (M_AddonIsGameFile(path))
+	{
+		S_StartSound(NULL, sfx_s26d);
+		result = "This file is part of the game.\nIt cannot be turned off.";
+	}
+	else
+	{
+		on = !PS3_Addons_IsOn(path);
+		if (!PS3_Addons_Set(path, on))
+		{
+			S_StartSound(NULL, sfx_s26d);
+			result = "The addon list could not be saved.";
+		}
+		else
+		{
+			S_StartSound(NULL, sfx_s221);
+			result = on ? "Addon turned on.\nIt will load at every start."
+				: "Addon turned off.\nRestart the game to unload it.";
+		}
+	}
+	M_StartMessage(va("%c%s\x80\n%s\n\n(Press a key)\n", ('\x80' + (highlightflags>>V_CHARCOLORSHIFT)), name, result), NULL, MM_NOTHING);
+}
+
+// addfile ignores these names without a message.
+static boolean M_AddonNameOK(const char *path)
+{
+	for (; *path; path++)
+		if (*path < 32 || *path > 126 || *path == ';' || *path == '"')
+			return false;
+	return true;
+}
+#endif
+
 static void M_AddonsClearName(INT32 choice)
 {
 	if (!majormods || prevmajormods)
@@ -4978,6 +5045,22 @@ static boolean M_AddonsRefresh(void)
 	if (!majormods && prevmajormods)
 		prevmajormods = false;
 
+#ifdef _PS3
+	// Major addons loaded at boot: there is no new file to report.
+	if (!refreshdirname)
+		prevmajormods = majormods;
+
+	if (addonpending[0] && refreshdirname && (refreshdirmenu & REFRESHDIR_ADDFILE))
+	{
+		const char *name = strrchr(addonpending, '/');
+		if (!(refreshdirmenu & REFRESHDIR_NOTLOADED)
+			&& !strcmp(name ? name + 1 : addonpending, refreshdirname)
+			&& !PS3_Addons_Set(addonpending, true))
+			CONS_Alert(CONS_WARNING, "The addon list could not be saved.\n");
+		addonpending[0] = '\0';
+	}
+#endif
+
 	if ((refreshdirmenu & REFRESHDIR_ADDFILE) || (majormods && !prevmajormods))
 	{
 		char *message = NULL;
@@ -4998,7 +5081,12 @@ static boolean M_AddonsRefresh(void)
 		else if (majormods && !prevmajormods)
 		{
 			S_StartSound(NULL, sfx_s221);
-			message = va("%c%s\x80\nYou've loaded a gameplay-modifying addon.\n\nRecord Attack has been disabled, but you\ncan still play alone in local Multiplayer.\n\nIf you wish to play Record Attack mode, restart the game to disable loaded addons.\n\n(Press a key)\n", ('\x80' + (highlightflags>>V_CHARCOLORSHIFT)), refreshdirname);
+#ifdef _PS3
+			message = va("%c%s\x80\nYou've loaded a gameplay-modifying addon.\n\nRecord Attack has been disabled, but you\ncan still play alone in local Multiplayer.\n\nIf you wish to play Record Attack mode, turn this addon off here, then restart the game.\n\n(Press a key)\n",
+#else
+			message = va("%c%s\x80\nYou've loaded a gameplay-modifying addon.\n\nRecord Attack has been disabled, but you\ncan still play alone in local Multiplayer.\n\nIf you wish to play Record Attack mode, restart the game to disable loaded addons.\n\n(Press a key)\n",
+#endif
+				 ('\x80' + (highlightflags>>V_CHARCOLORSHIFT)), refreshdirname);
 			prevmajormods = majormods;
 		}
 
@@ -5108,6 +5196,11 @@ static void M_DrawAddons(void)
 			{
 				flags |= V_TRANSLUCENT;
 				V_DrawSmallScaledPatch(x-(16+4), y, V_TRANSLUCENT, addonsp[(type & ~EXT_LOADED)]);
+#ifdef _PS3
+				// No mark: still loaded, but turned off for the next start.
+				if ((type & ~EXT_LOADED) < EXT_LOADSTART || PS3_Addons_IsOn(M_AddonPath(i))
+					|| M_AddonIsGameFile(M_AddonPath(i)))
+#endif
 				V_DrawSmallScaledPatch(x-(16+4), y, 0, addonsp[NUM_EXT+2]);
 			}
 			else
@@ -5319,9 +5412,28 @@ static void M_HandleAddons(INT32 choice)
 						case EXT_KART:
 #endif
 						case EXT_PK3:
+#ifdef _PS3
+							if (!M_AddonNameOK(M_AddonPath(dir_on[menudepthleft])))
+							{
+								S_StartSound(NULL, sfx_s26d);
+								M_StartMessage("This file name has characters\nthat the game cannot use.\nRename the file.\n\n(Press a key)\n", NULL, MM_NOTHING);
+								break;
+							}
+							strlcpy(addonpending, M_AddonPath(dir_on[menudepthleft]), sizeof addonpending);
+#endif
 							COM_BufAddText(va("addfile \"%s%s\"", menupath, dirmenu[dir_on[menudepthleft]]+DIR_STRING));
 							break;
 						default:
+#ifdef _PS3
+							{
+								const UINT8 loadedtype = (UINT8)dirmenu[dir_on[menudepthleft]][DIR_TYPE];
+								if ((loadedtype & EXT_LOADED) && (loadedtype & ~EXT_LOADED) >= EXT_LOADSTART)
+								{
+									M_AddonToggle(dir_on[menudepthleft]);
+									break;
+								}
+							}
+#endif
 							S_StartSound(NULL, sfx_s26d);
 					}
 				}
