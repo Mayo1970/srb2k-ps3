@@ -430,7 +430,7 @@ void *Z_MallocAlign(size_t size, INT32 tag, void *user, INT32 alignbits)
 #endif
 {
 #ifdef _PS3
-	if (alignbits < 4)
+	if (alignbits < 4 || alignbits > 31) // 1<<32 is 0 on PPC, which returned NULL
 		alignbits = 4;
 #endif
 	size_t extrabytes = (1<<alignbits) - (sizeof(size_t)*8 > (UINT32) alignbits); // only subtract 1 if the bit shift did not cause an overflow
