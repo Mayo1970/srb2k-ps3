@@ -4,7 +4,7 @@
 
 # SRB2Kart for PlayStation 3
 
-Version 1.0
+Version 1.0.1
 
 This is an unofficial PlayStation 3 port of [SRB2Kart](https://github.com/STJr/Kart-Public) v1.6, a kart racer built on the Sonic fangame [Sonic Robo Blast 2](https://srb2.org/). For other platforms, use the [original project](https://github.com/STJr/Kart-Public).
 
